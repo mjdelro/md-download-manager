@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -20,6 +21,7 @@ pub const DEFAULT_API_PORT: u16 = 15151;
 struct ApiState {
     manager: DownloadManager,
     default_save_dir: PathBuf,
+    on_show: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -58,6 +60,14 @@ struct ErrorBody {
 }
 
 pub fn build_router(manager: DownloadManager, default_save_dir: PathBuf) -> Router {
+    build_router_with_show(manager, default_save_dir, None)
+}
+
+pub fn build_router_with_show(
+    manager: DownloadManager,
+    default_save_dir: PathBuf,
+    on_show: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
@@ -66,10 +76,12 @@ pub fn build_router(manager: DownloadManager, default_save_dir: PathBuf) -> Rout
     let state = ApiState {
         manager,
         default_save_dir,
+        on_show,
     };
 
     Router::new()
         .route("/ping", get(handle_ping))
+        .route("/show", post(handle_show))
         .route("/downloads", get(handle_list_downloads))
         .route("/downloads/clear-completed", post(handle_clear_completed))
         .route("/add", post(handle_add))
@@ -87,10 +99,19 @@ pub async fn serve_loopback(
     default_save_dir: PathBuf,
     port: u16,
 ) -> std::io::Result<()> {
+    serve_loopback_with_show(manager, default_save_dir, port, None).await
+}
+
+pub async fn serve_loopback_with_show(
+    manager: DownloadManager,
+    default_save_dir: PathBuf,
+    port: u16,
+    on_show: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> std::io::Result<()> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = TcpListener::bind(addr).await?;
     info!("browser extension API listening on http://{addr}");
-    let router = build_router(manager, default_save_dir);
+    let router = build_router_with_show(manager, default_save_dir, on_show);
     axum::serve(listener, router).await
 }
 
@@ -100,11 +121,27 @@ pub fn spawn_loopback(
     default_save_dir: PathBuf,
     port: u16,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_loopback_with_show(manager, default_save_dir, port, None)
+}
+
+pub fn spawn_loopback_with_show(
+    manager: DownloadManager,
+    default_save_dir: PathBuf,
+    port: u16,
+    on_show: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        if let Err(err) = serve_loopback(manager, default_save_dir, port).await {
+        if let Err(err) = serve_loopback_with_show(manager, default_save_dir, port, on_show).await {
             warn!("browser extension API stopped on 127.0.0.1:{port}: {err}");
         }
     })
+}
+
+async fn handle_show(State(state): State<ApiState>) -> StatusCode {
+    if let Some(ref cb) = state.on_show {
+        cb();
+    }
+    StatusCode::NO_CONTENT
 }
 
 async fn handle_ping() -> Json<PingResponse> {

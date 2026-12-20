@@ -63,6 +63,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nth(1)
         .filter(|a| a.starts_with("http://") || a.starts_with("https://"));
 
+    // Single-instance check: if an instance is already running on the loopback port,
+    // raise its window (and forward any CLI URL) instead of spawning a duplicate tray icon.
+    if notify_existing_instance(DEFAULT_API_PORT, cli_url.as_deref()) {
+        return Ok(());
+    }
+
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -83,10 +89,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _sched = {
         let _guard = runtime.enter();
         mgr.spawn_scheduler_loop(Duration::from_secs(5))
-    };
-    let _api = {
-        let _guard = runtime.enter();
-        md_core::spawn_loopback(mgr.clone(), default_save_dir.clone(), DEFAULT_API_PORT)
     };
 
     #[cfg(target_os = "linux")]
@@ -110,6 +112,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let ui = MainWindow::new()?;
+    let _api = {
+        let _guard = runtime.enter();
+        let ui_weak = ui.as_weak();
+        let on_show: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let ui_w = ui_weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui_w.upgrade() {
+                    let _ = ui.show();
+                }
+            });
+        });
+        md_core::spawn_loopback_with_show(
+            mgr.clone(),
+            default_save_dir.clone(),
+            DEFAULT_API_PORT,
+            Some(on_show),
+        )
+    };
     ui.set_input_save_dir(SharedString::from(default_save_dir.to_string_lossy().as_ref()));
     ui.set_open_on_boot(platform::is_autostart_enabled());
     ui.set_dark_mode(platform::is_system_dark_mode());
@@ -122,11 +142,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tray_handle: Arc<Mutex<Option<Arc<tray::TrayHandle>>>> = Arc::new(Mutex::new(None));
     {
         let mgr_clone = mgr.clone();
+        let dl_dir = default_save_dir.clone();
         let ui_weak = ui.as_weak();
         let rt = Arc::clone(&runtime);
         let tray_slot = Arc::clone(&tray_handle);
         runtime.spawn(async move {
-            if let Some(handle) = tray::spawn_tray(mgr_clone, ui_weak, rt).await {
+            if let Some(handle) = tray::spawn_tray(mgr_clone, dl_dir, ui_weak, rt).await {
                 *tray_slot.lock().unwrap() = Some(Arc::new(handle));
             }
         });
@@ -151,16 +172,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_show_add_dialog(true);
     }
 
-    // Close-to-tray when active downloads exist and tray is available; otherwise quit cleanly.
+    // Persist in system tray by default when closing the window (Exit from tray menu quits cleanly).
     {
-        let snaps_cache = Arc::clone(&latest_snapshots);
         let tray_slot = Arc::clone(&tray_handle);
         ui.window().on_close_requested(move || {
-            let has_active = snaps_cache.lock().unwrap().iter().any(|s| {
-                matches!(s.status, DownloadStatus::Probing | DownloadStatus::Downloading)
-            });
             let has_tray = tray_slot.lock().unwrap().is_some();
-            if has_active && has_tray {
+            if has_tray {
                 slint::CloseRequestResponse::HideWindow
             } else {
                 let _ = slint::quit_event_loop();
@@ -412,9 +429,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .as_ref()
                 .and_then(|i| i.asset.clone());
             let Some(asset) = asset else {
-                if let Some(url) = info_slot.lock().unwrap().as_ref().map(|i| i.release_url.clone()) {
-                    open_url_in_browser(&url);
-                }
+                ui.set_update_error(SharedString::from(
+                    "No direct installer asset found for this platform yet. Click Check Again or Release Page.",
+                ));
                 return;
             };
 
@@ -1175,7 +1192,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    ui.run()?;
+    ui.show()?;
+    slint::run_event_loop_until_quit()?;
     Ok(())
 }
 
@@ -1476,6 +1494,34 @@ fn format_bytes(bytes: u64) -> String {
 
 fn format_speed(bps: u64) -> String {
     format!("{}/s", format_bytes(bps))
+}
+
+fn notify_existing_instance(port: u16, cli_url: Option<&str>) -> bool {
+    use std::io::Write;
+    use std::net::{SocketAddr, TcpStream};
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.write_all(
+        b"POST /show HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    let _ = stream.flush();
+
+    if let Some(url) = cli_url {
+        if let Ok(mut s2) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) {
+            let body = format!("{{\"url\":\"{}\",\"start_immediately\":true}}", url.replace('"', "\\\""));
+            let req = format!(
+                "POST /add HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s2.write_all(req.as_bytes());
+            let _ = s2.flush();
+        }
+    }
+    true
 }
 
 fn open_url_in_browser(url: &str) {

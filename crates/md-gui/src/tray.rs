@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use ksni::menu::{MenuItem, StandardItem};
@@ -7,10 +8,11 @@ mod linux {
     use md_core::DownloadManager;
     use slint::ComponentHandle;
 
-    use crate::MainWindow;
+    use crate::{platform, MainWindow};
 
     pub struct MdTray {
         manager: DownloadManager,
+        download_dir: PathBuf,
         ui_weak: slint::Weak<MainWindow>,
         runtime: Arc<tokio::runtime::Runtime>,
         active_count: usize,
@@ -35,47 +37,21 @@ mod linux {
         }
 
         fn icon_name(&self) -> String {
-            "folder-download".to_string()
+            "md-download-manager".to_string()
         }
 
         fn icon_pixmap(&self) -> Vec<Icon> {
-            // Simple 16x16 ARGB accent badge fallback in case icon theme lacks `folder-download`.
-            let size = 16usize;
-            let mut data = vec![0u8; size * size * 4];
-            for y in 0..size {
-                for x in 0..size {
-                    let idx = (y * size + x) * 4;
-                    let inside = (2..14).contains(&x) && (2..14).contains(&y);
-                    let arrow = (x == 7 || x == 8) && (4..10).contains(&y)
-                        || (y == 9 && (5..11).contains(&x))
-                        || (y == 10 && (6..10).contains(&x))
-                        || (y == 11 && (7..9).contains(&x));
-                    if arrow {
-                        data[idx] = 255;     // A
-                        data[idx + 1] = 255; // R
-                        data[idx + 2] = 255; // G
-                        data[idx + 3] = 255; // B
-                    } else if inside {
-                        data[idx] = 255;     // A
-                        data[idx + 1] = 79;  // R
-                        data[idx + 2] = 140; // G
-                        data[idx + 3] = 255; // B
-                    }
-                }
-            }
+            // Exact 32x32 ARGB32 app logo so the tray icon always matches even inside AppImage.
+            const ARGB_32: &[u8] = include_bytes!("../../../assets/logo-32.argb");
             vec![Icon {
-                width: size as i32,
-                height: size as i32,
-                data,
+                width: 32,
+                height: 32,
+                data: ARGB_32.to_vec(),
             }]
         }
 
         fn status(&self) -> Status {
-            if self.active_count > 0 {
-                Status::Active
-            } else {
-                Status::Passive
-            }
+            Status::Active
         }
 
         fn activate(&mut self, _x: i32, _y: i32) {
@@ -103,7 +79,7 @@ mod linux {
                 .into(),
                 MenuItem::Separator,
                 StandardItem {
-                    label: "Show Window".to_string(),
+                    label: "Open".to_string(),
                     activate: Box::new(|this: &mut Self| {
                         let ui_weak = this.ui_weak.clone();
                         let _ = slint::invoke_from_event_loop(move || {
@@ -116,7 +92,16 @@ mod linux {
                 }
                 .into(),
                 StandardItem {
-                    label: "Pause All".to_string(),
+                    label: "Show Downloads".to_string(),
+                    activate: Box::new(|this: &mut Self| {
+                        platform::open_directory(&this.download_dir);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                MenuItem::Separator,
+                StandardItem {
+                    label: "Pause Downloads".to_string(),
                     activate: Box::new(|this: &mut Self| {
                         let _guard = this.runtime.enter();
                         let _ = this.manager.pause_all();
@@ -125,7 +110,7 @@ mod linux {
                 }
                 .into(),
                 StandardItem {
-                    label: "Resume All".to_string(),
+                    label: "Resume".to_string(),
                     activate: Box::new(|this: &mut Self| {
                         let _guard = this.runtime.enter();
                         let _ = this.manager.resume_all();
@@ -135,7 +120,7 @@ mod linux {
                 .into(),
                 MenuItem::Separator,
                 StandardItem {
-                    label: "Quit".to_string(),
+                    label: "Exit".to_string(),
                     activate: Box::new(|_this: &mut Self| {
                         let _ = slint::invoke_from_event_loop(|| {
                             let _ = slint::quit_event_loop();
@@ -165,11 +150,13 @@ mod linux {
 
     pub async fn spawn_tray(
         manager: DownloadManager,
+        download_dir: PathBuf,
         ui_weak: slint::Weak<MainWindow>,
         runtime: Arc<tokio::runtime::Runtime>,
     ) -> Option<TrayHandle> {
         let tray = MdTray {
             manager,
+            download_dir,
             ui_weak,
             runtime,
             active_count: 0,
@@ -199,6 +186,7 @@ impl TrayHandle {
 #[cfg(not(target_os = "linux"))]
 pub async fn spawn_tray(
     _manager: md_core::DownloadManager,
+    _download_dir: std::path::PathBuf,
     _ui_weak: slint::Weak<crate::MainWindow>,
     _runtime: std::sync::Arc<tokio::runtime::Runtime>,
 ) -> Option<TrayHandle> {

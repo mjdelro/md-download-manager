@@ -12,7 +12,10 @@ pub mod speed;
 pub mod updater;
 pub mod verify;
 
-pub use api::{build_router, serve_loopback, spawn_loopback, DEFAULT_API_PORT};
+pub use api::{
+    build_router, build_router_with_show, serve_loopback, serve_loopback_with_show, spawn_loopback,
+    spawn_loopback_with_show, DEFAULT_API_PORT,
+};
 pub use batch::expand_batch_urls;
 pub use category::Category;
 

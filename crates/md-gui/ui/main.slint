@@ -242,8 +242,8 @@ component ContextMenuItem inherits Rectangle {
 }
 
 export component MainWindow inherits Window {
-    title: "MD Download Manager 0.2.3 BETA";
-    default-font-family: "Intel One Mono";
+    title: "MD Download Manager 0.2.4 BETA";
+    default-font-family: "Source Code Pro";
     icon: @image-url("../../../assets/logo-64.png");
     preferred-width: 1080px;
     preferred-height: 700px;
@@ -348,7 +348,7 @@ export component MainWindow inherits Window {
     in-out property <bool> update-ready: false;
     in-out property <float> update-progress: 0.0;
     in property <string> update-sidebar-label: "Checking updates…";
-    in property <string> update-current-version: "0.2.3-beta";
+    in property <string> update-current-version: "0.2.4-beta";
     in property <string> update-latest-version: "";
     in property <string> update-asset-name: "";
     in property <string> update-asset-size: "";
@@ -1313,11 +1313,11 @@ export component MainWindow inherits Window {
             }
 
             Rectangle {
-                x: 12px;
-                y: 48px;
-                width: 232px;
-                height: 196px;
-                border-radius: 8px;
+                x: 16px;
+                y: 50px;
+                width: 256px;
+                height: 192px;
+                border-radius: 10px;
                 border-width: 1px;
                 border-color: Palette.border;
                 background: Palette.surface-raised;
@@ -1326,20 +1326,42 @@ export component MainWindow inherits Window {
 
                 VerticalLayout {
                     padding: 8px;
-                    spacing: 6px;
+                    spacing: 4px;
+                    alignment: start;
 
-                    ContextMenuItem {
-                        label: "Install Extensions…";
-                        clicked => {
-                            root.show-app-menu = false;
-                            root.open-ext-install-dialog();
+                    // 1. Install Extensions row
+                    Rectangle {
+                        height: 34px;
+                        border-radius: 6px;
+                        background: ext-item-touch.has-hover ? Palette.hover : transparent;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            alignment: space-between;
+
+                            Text {
+                                text: "Install Extensions…";
+                                color: Palette.text;
+                                font-size: 12px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                text: "›";
+                                color: Palette.text-muted;
+                                font-size: 15px;
+                                vertical-alignment: center;
+                            }
                         }
-                    }
 
-                    ContextMenuItem {
-                        label: root.dark-mode ? "Theme: Warm Coal (Dark)" : "Theme: Warm Paper (Light)";
-                        clicked => {
-                            root.dark-mode = !root.dark-mode;
+                        ext-item-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.show-app-menu = false;
+                                root.open-ext-install-dialog();
+                            }
                         }
                     }
 
@@ -1348,13 +1370,122 @@ export component MainWindow inherits Window {
                         background: Palette.border;
                     }
 
-                    HorizontalLayout {
-                        padding-left: 6px;
-                        padding-right: 6px;
-                        CheckBox {
-                            text: "Open on boot";
-                            checked <=> root.open-on-boot;
-                            toggled => { root.autostart-toggled(self.checked); }
+                    // 2. Theme row with segmented Dark | Light pill toggle
+                    Rectangle {
+                        height: 36px;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 6px;
+                            alignment: space-between;
+
+                            Text {
+                                text: "Theme";
+                                color: Palette.text;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                width: 108px;
+                                height: 24px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: Palette.border;
+                                background: Palette.bg;
+
+                                HorizontalLayout {
+                                    padding: 2px;
+                                    spacing: 2px;
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        border-radius: 4px;
+                                        background: root.dark-mode ? Palette.accent : transparent;
+
+                                        Text {
+                                            text: "Dark";
+                                            color: root.dark-mode ? Palette.accent-text : Palette.text-muted;
+                                            font-size: 10px;
+                                            font-weight: root.dark-mode ? 600 : 400;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.dark-mode = true; }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        border-radius: 4px;
+                                        background: !root.dark-mode ? Palette.accent : transparent;
+
+                                        Text {
+                                            text: "Light";
+                                            color: !root.dark-mode ? Palette.accent-text : Palette.text-muted;
+                                            font-size: 10px;
+                                            font-weight: !root.dark-mode ? 600 : 400;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.dark-mode = false; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Open on boot row with compact pill switch
+                    Rectangle {
+                        height: 36px;
+                        border-radius: 6px;
+                        background: boot-touch.has-hover ? Palette.hover : transparent;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 8px;
+                            alignment: space-between;
+
+                            Text {
+                                text: "Open on boot";
+                                color: Palette.text;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                width: 34px;
+                                height: 18px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 9px;
+                                background: root.open-on-boot ? Palette.success : Palette.border;
+
+                                Rectangle {
+                                    width: 14px;
+                                    height: 14px;
+                                    y: 2px;
+                                    x: root.open-on-boot ? 18px : 2px;
+                                    border-radius: 7px;
+                                    background: Palette.bg;
+                                    animate x { duration: 120ms; }
+                                }
+                            }
+                        }
+
+                        boot-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.open-on-boot = !root.open-on-boot;
+                                root.autostart-toggled(root.open-on-boot);
+                            }
                         }
                     }
 
@@ -1363,9 +1494,11 @@ export component MainWindow inherits Window {
                         background: Palette.border;
                     }
 
+                    // 4. Speed limit compact selector (no dead gap)
                     VerticalLayout {
-                        padding-left: 6px;
+                        padding-left: 10px;
                         padding-right: 6px;
+                        padding-top: 4px;
                         spacing: 4px;
 
                         Text {
@@ -2207,7 +2340,7 @@ export component MainWindow inherits Window {
                             text: "Release Page";
                             clicked => { root.open-update-release-page(); }
                         }
-                        if !root.update-checking && !root.update-downloading && !root.update-available && !root.update-ready: Button {
+                        if !root.update-checking && !root.update-downloading && !root.update-ready: Button {
                             text: "Check Again";
                             clicked => { root.check-for-updates(); }
                         }
