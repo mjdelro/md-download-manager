@@ -9,9 +9,9 @@
     <key>CFBundleIdentifier</key>
     <string>com.mddownloadmanager.app</string>
     <key>CFBundleVersion</key>
-    <string>0.2.5</string>
+    <string>0.2.6</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.5</string>
+    <string>0.2.6</string>
     <key>CFBundleExecutable</key>
     <string>md-gui</string>
     <key>CFBundleIconFile</key>
