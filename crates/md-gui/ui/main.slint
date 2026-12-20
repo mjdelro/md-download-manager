@@ -297,6 +297,7 @@ export component MainWindow inherits Window {
     callback show-in-folder(string);
     callback open-download-dir();
     callback remove-download(string);
+    callback remove-download-with-file(string);
     callback redownload(string);
     callback confirm-redownload(string, bool); // (id, overwrite)
     callback clear-completed();
@@ -751,7 +752,7 @@ export component MainWindow inherits Window {
                                                 root.select-download(item.id);
                                                 root.context-id = item.id;
                                                 root.context-x = clamp(self.absolute-position.x + self.mouse-x, 8px, root.width - 178px);
-                                                root.context-y = clamp(self.absolute-position.y + self.mouse-y, 8px, root.height - 170px);
+                                                root.context-y = clamp(self.absolute-position.y + self.mouse-y, 8px, root.height - 202px);
                                                 root.show-context-menu = true;
                                             }
                                         }
@@ -1088,7 +1089,7 @@ export component MainWindow inherits Window {
                 x: root.context-x;
                 y: root.context-y;
                 width: 168px;
-                height: 162px;
+                height: 194px;
                 border-radius: 8px;
                 border-width: 1px;
                 border-color: Palette.border;
@@ -1134,6 +1135,14 @@ export component MainWindow inherits Window {
                         clicked => {
                             root.show-context-menu = false;
                             root.remove-download(root.context-id);
+                        }
+                    }
+                    ContextMenuItem {
+                        label: "Delete File";
+                        tint: Palette.danger;
+                        clicked => {
+                            root.show-context-menu = false;
+                            root.remove-download-with-file(root.context-id);
                         }
                     }
                 }

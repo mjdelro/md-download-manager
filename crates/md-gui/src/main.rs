@@ -547,6 +547,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mgr_clone = mgr.clone();
         let ui_weak = ui.as_weak();
         let snaps_cache = Arc::clone(&latest_snapshots);
+        let models_c = models.clone();
+        let rt = Arc::clone(&runtime);
+        ui.on_remove_download_with_file(move |id| {
+            let id_str = id.to_string();
+            {
+                let mut snaps = snaps_cache.lock().unwrap();
+                snaps.retain(|s| s.id != id_str);
+                if let Some(ui) = ui_weak.upgrade() {
+                    if ui.get_selected_id() == id {
+                        ui.set_selected_id(SharedString::from(""));
+                    }
+                    refresh_ui(&ui, &models_c, &snaps);
+                }
+            }
+            let _guard = rt.enter();
+            let _ = mgr_clone.remove_download(&id_str, true);
+        });
+    }
+    {
+        let mgr_clone = mgr.clone();
+        let ui_weak = ui.as_weak();
+        let snaps_cache = Arc::clone(&latest_snapshots);
         let rt = Arc::clone(&runtime);
         ui.on_redownload(move |id| {
             let id_str = id.to_string();
