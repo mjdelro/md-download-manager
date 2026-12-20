@@ -96,15 +96,17 @@ impl DownloadManager {
 
     pub fn get_category_extensions(&self, category: Category) -> Vec<String> {
         let guard = self.category_extensions.lock().expect("cat_exts mutex poisoned");
-        if let Some(list) = guard.get(&category) {
-            list.clone()
+        let mut list = if let Some(saved) = guard.get(&category) {
+            saved.clone()
         } else {
             category
                 .default_extensions()
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect()
-        }
+        };
+        list.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+        list
     }
 
     pub fn set_category_extensions(&self, category: Category, exts: Vec<String>) -> Result<()> {
@@ -116,6 +118,7 @@ impl DownloadManager {
                 }
             }
         }
+        normalized.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
         self.db.save_category_extensions(category, &normalized)?;
         self.category_extensions
             .lock()

@@ -1,3 +1,4 @@
+mod extensions;
 mod platform;
 mod tray;
 
@@ -298,6 +299,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         ui.on_autostart_toggled(move |enabled| {
             platform::set_autostart_enabled(enabled);
+        });
+    }
+
+    // Install Browser Extensions modal
+    let ext_targets: Arc<Mutex<Vec<(extensions::BrowserTarget, bool)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+
+    {
+        let ui_weak = ui.as_weak();
+        let targets_slot = Arc::clone(&ext_targets);
+        ui.on_open_ext_install_dialog(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let detected: Vec<(extensions::BrowserTarget, bool)> = extensions::detect_browsers()
+                .into_iter()
+                .map(|b| {
+                    let checked = b.default_checked;
+                    (b, checked)
+                })
+                .collect();
+            *targets_slot.lock().unwrap() = detected.clone();
+            push_browser_items(&ui, &detected);
+            ui.set_ext_install_status(SharedString::from(""));
+            ui.set_ext_install_done(false);
+            ui.set_ext_install_ok(true);
+            ui.set_show_ext_install_dialog(true);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let targets_slot = Arc::clone(&ext_targets);
+        ui.on_toggle_ext_browser(move |idx, checked| {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut list = targets_slot.lock().unwrap();
+            if let Some(entry) = list.get_mut(idx as usize) {
+                entry.1 = checked;
+            }
+            push_browser_items(&ui, &list);
+            ui.set_ext_install_done(false);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let targets_slot = Arc::clone(&ext_targets);
+        ui.on_submit_ext_install(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let selected: Vec<extensions::BrowserTarget> = targets_slot
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, checked)| *checked)
+                .map(|(b, _)| b.clone())
+                .collect();
+            let (ok, summary) = extensions::sideload_selected(&selected);
+            ui.set_ext_install_ok(ok);
+            ui.set_ext_install_status(SharedString::from(summary));
+            ui.set_ext_install_done(true);
         });
     }
 
@@ -1201,8 +1264,24 @@ fn format_speed(bps: u64) -> String {
     format!("{}/s", format_bytes(bps))
 }
 
+fn push_browser_items(ui: &MainWindow, list: &[(extensions::BrowserTarget, bool)]) {
+    let items: Vec<BrowserItem> = list
+        .iter()
+        .map(|(b, checked)| BrowserItem {
+            id: SharedString::from(b.id.as_str()),
+            name: SharedString::from(b.name.as_str()),
+            detail: SharedString::from(b.detail.as_str()),
+            checked: *checked,
+            detected: b.detected,
+        })
+        .collect();
+    ui.set_ext_browsers(ModelRc::from(Rc::new(VecModel::from(items))));
+}
+
 fn push_pill_rows(ui: &MainWindow, exts: &[String]) {
-    let rows: Vec<ModelRc<SharedString>> = exts
+    let mut sorted = exts.to_vec();
+    sorted.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    let rows: Vec<ModelRc<SharedString>> = sorted
         .chunks(6)
         .map(|chunk| {
             let items: Vec<SharedString> =

@@ -5,7 +5,34 @@
 <h1 align="center">MD Download Manager</h1>
 
 <p align="center">
-  A fast, lightweight native desktop download manager written in Rust and Slint.
+  <strong>v0.2.0 BETA</strong> — A fast, lightweight native desktop download manager written in Rust and Slint.
+</p>
+
+<p align="center">
+  <a href="https://github.com/mjdelro/md-download-manager/releases/tag/v0.2.0-beta">
+    <img src="https://img.shields.io/badge/release-v0.2.0--beta-4f8cff?style=for-the-badge" alt="Release v0.2.0-beta" />
+  </a>
+  <a href="https://github.com/mjdelro/md-download-manager/actions/workflows/release.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/mjdelro/md-download-manager/release.yml?style=for-the-badge&label=build" alt="Build Status" />
+  </a>
+  <a href="https://github.com/mjdelro/md-download-manager/releases">
+    <img src="https://img.shields.io/github/downloads/mjdelro/md-download-manager/total?style=for-the-badge&color=34c38f" alt="Total Downloads" />
+  </a>
+  <a href="https://github.com/mjdelro/md-download-manager/stargazers">
+    <img src="https://img.shields.io/github/stars/mjdelro/md-download-manager?style=for-the-badge&color=e5a93c" alt="GitHub Stars" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/license-MIT-8b93a6?style=for-the-badge" alt="MIT License" />
+  </a>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Linux-AppImage-145a2b?style=flat-square&logo=linux&logoColor=white" alt="Linux AppImage" />
+  <img src="https://img.shields.io/badge/Windows-MSI-0078d4?style=flat-square&logo=windows&logoColor=white" alt="Windows MSI" />
+  <img src="https://img.shields.io/badge/macOS-DMG%20(arm64)-333333?style=flat-square&logo=apple&logoColor=white" alt="macOS DMG" />
+  <img src="https://img.shields.io/badge/Firefox-Signed%20XPI-ff7139?style=flat-square&logo=firefox&logoColor=white" alt="Firefox Extension" />
+  <img src="https://img.shields.io/badge/Chrome-MV3%20Extension-4285f4?style=flat-square&logo=googlechrome&logoColor=white" alt="Chrome Extension" />
+  <img src="https://img.shields.io/badge/Rust-Slint-dea584?style=flat-square&logo=rust&logoColor=white" alt="Built with Rust and Slint" />
 </p>
 
 ---
@@ -14,17 +41,17 @@
 
 | Platform | Package | Link |
 |---|---|---|
-| **Linux (x86_64)** | AppImage | [MDDownloadManager-0.1.0-x86_64.AppImage](https://github.com/mjdelro/md-download-manager/releases/latest/download/MDDownloadManager-0.1.0-x86_64.AppImage) |
-| **Windows (x64)** | MSI Installer | [MDDownloadManager-0.1.0-x64.msi](https://github.com/mjdelro/md-download-manager/releases/latest/download/MDDownloadManager-0.1.0-x64.msi) |
-| **macOS (Apple Silicon)** | DMG | [MDDownloadManager-0.1.0-arm64.dmg](https://github.com/mjdelro/md-download-manager/releases/latest/download/MDDownloadManager-0.1.0-arm64.dmg) |
-| **Firefox (Signed)** | Signed XPI | [md-download-manager-0.1.0-signed.xpi](https://github.com/mjdelro/md-download-manager/releases/latest/download/md-download-manager-0.1.0-signed.xpi) |
+| **Linux (x86_64)** | AppImage | [MDDownloadManager-0.2.0-beta-x86_64.AppImage](https://github.com/mjdelro/md-download-manager/releases/download/v0.2.0-beta/MDDownloadManager-0.2.0-beta-x86_64.AppImage) |
+| **Windows (x64)** | MSI Installer | [MDDownloadManager-0.2.0-x64.msi](https://github.com/mjdelro/md-download-manager/releases/download/v0.2.0-beta/MDDownloadManager-0.2.0-x64.msi) |
+| **macOS (Apple Silicon)** | DMG | [MDDownloadManager-0.2.0-beta-arm64.dmg](https://github.com/mjdelro/md-download-manager/releases/download/v0.2.0-beta/MDDownloadManager-0.2.0-beta-arm64.dmg) |
+| **Firefox (Signed)** | Signed XPI | [md-download-manager-0.1.0-signed.xpi](https://github.com/mjdelro/md-download-manager/releases/download/v0.1.0/md-download-manager-0.1.0-signed.xpi) |
 
 Browse all versions on the [Releases page](https://github.com/mjdelro/md-download-manager/releases).
 
 > **Linux AppImage quick start:**
 > ```bash
-> chmod +x MDDownloadManager-0.1.0-x86_64.AppImage
-> ./MDDownloadManager-0.1.0-x86_64.AppImage
+> chmod +x MDDownloadManager-0.2.0-beta-x86_64.AppImage
+> ./MDDownloadManager-0.2.0-beta-x86_64.AppImage
 > ```
 
 ---
@@ -72,7 +99,7 @@ Browse all versions on the [Releases page](https://github.com/mjdelro/md-downloa
 The desktop app exposes a loopback API on `http://127.0.0.1:15151`.
 
 ### Firefox (140+)
-Install permanently using the Mozilla-signed add-on from [Releases](https://github.com/mjdelro/md-download-manager/releases/latest/download/md-download-manager-0.1.0-signed.xpi) (open the downloaded `.xpi` in Firefox or drag it into `about:addons`).
+Install permanently using the Mozilla-signed add-on from [Releases](https://github.com/mjdelro/md-download-manager/releases/download/v0.1.0/md-download-manager-0.1.0-signed.xpi) (open the downloaded `.xpi` in Firefox or drag it into `about:addons`).
 
 For development, you can also open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** and select `extension/manifest.json`.
 
@@ -104,7 +131,7 @@ cargo build --release -p md-gui
 
 - **Linux AppImage:** `./packaging/linux/build-appimage.sh`
 - **macOS DMG (on macOS):** `./packaging/macos/build-dmg.sh`
-- **Windows MSI (on Windows with WiX v4):** `.\packaging\windows\build-msi.ps1 -Version 0.1.0`
+- **Windows MSI (on Windows with WiX v4):** `.\packaging\windows\build-msi.ps1 -Version 0.2.0`
 
 Pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds and publishes the Linux AppImage, macOS DMG, Windows MSI, and browser extension `.xpi` to GitHub Releases.
 
