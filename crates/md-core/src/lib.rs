@@ -8,6 +8,7 @@ pub mod hls;
 pub mod manager;
 pub mod models;
 pub mod speed;
+pub mod updater;
 pub mod verify;
 
 pub use api::{build_router, serve_loopback, spawn_loopback, DEFAULT_API_PORT};
@@ -22,6 +23,9 @@ pub use models::{
     ScheduleRule, SegmentRecord, SegmentSnapshot, SegmentState, VerificationStatus,
 };
 pub use speed::SpeedLimiter;
+pub use updater::{
+    check_for_update, download_update, is_newer_version, UpdateAsset, UpdateInfo, CURRENT_VERSION,
+};
 pub use verify::{
     check_segments_contiguous, compute_file_sha256, normalize_sha256, verify_downloaded_file,
     VerificationReport,

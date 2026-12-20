@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use md_core::{
-    expand_batch_urls, AddDownloadRequest, Category, Database, DownloadManager, DownloadSnapshot,
-    DownloadStatus, EngineConfig, RedownloadMode, SegmentState, VerificationStatus,
-    DEFAULT_API_PORT,
+    check_for_update, download_update, expand_batch_urls, AddDownloadRequest, Category, Database,
+    DownloadManager, DownloadSnapshot, DownloadStatus, EngineConfig, RedownloadMode, SegmentState,
+    UpdateInfo, VerificationStatus, CURRENT_VERSION, DEFAULT_API_PORT,
 };
 use slint::{Model, ModelRc, SharedString, VecModel};
 
@@ -113,6 +113,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_input_save_dir(SharedString::from(default_save_dir.to_string_lossy().as_ref()));
     ui.set_open_on_boot(platform::is_autostart_enabled());
     ui.set_dark_mode(platform::is_system_dark_mode());
+    ui.set_update_current_version(SharedString::from(CURRENT_VERSION));
+    ui.set_update_sidebar_label(SharedString::from(format!("{CURRENT_VERSION} - latest version")));
 
     let models = Rc::new(std::cell::RefCell::new(UiModels::new()));
     models.borrow().bind(&ui);
@@ -300,6 +302,207 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         ui.on_autostart_toggled(move |enabled| {
             platform::set_autostart_enabled(enabled);
+        });
+    }
+
+    // Software update checker & in-modal automatic updater
+    let update_info_slot: Arc<Mutex<Option<UpdateInfo>>> = Arc::new(Mutex::new(None));
+    let downloaded_update_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+
+    let spawn_update_check = {
+        let rt = Arc::clone(&runtime);
+        let ui_weak = ui.as_weak();
+        let info_slot = Arc::clone(&update_info_slot);
+        move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_update_checking(true);
+                ui.set_update_error(SharedString::from(""));
+                ui.set_update_sidebar_label(SharedString::from("Checking updates…"));
+            }
+            let ui_w = ui_weak.clone();
+            let slot = Arc::clone(&info_slot);
+            rt.spawn(async move {
+                let res = check_for_update().await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = ui_w.upgrade() else {
+                        return;
+                    };
+                    ui.set_update_checking(false);
+                    match res {
+                        Ok(info) => {
+                            let avail = info.update_available;
+                            ui.set_update_available(avail);
+                            ui.set_update_latest_version(SharedString::from(info.latest_version.as_str()));
+                            if avail {
+                                ui.set_update_sidebar_label(SharedString::from("Update available"));
+                                ui.set_update_status_text(SharedString::from(format!(
+                                    "Version {} is available and ready to install.",
+                                    info.latest_version
+                                )));
+                                if let Some(ref asset) = info.asset {
+                                    ui.set_update_asset_name(SharedString::from(asset.name.as_str()));
+                                    ui.set_update_asset_size(SharedString::from(format_bytes(asset.size)));
+                                } else {
+                                    ui.set_update_asset_name(SharedString::from(""));
+                                    ui.set_update_asset_size(SharedString::from(""));
+                                }
+                            } else {
+                                ui.set_update_sidebar_label(SharedString::from(format!(
+                                    "{} - latest version",
+                                    info.current_version
+                                )));
+                                ui.set_update_status_text(SharedString::from(format!(
+                                    "You are running the latest version ({}).",
+                                    info.current_version
+                                )));
+                                ui.set_update_asset_name(SharedString::from(""));
+                                ui.set_update_asset_size(SharedString::from(""));
+                            }
+                            *slot.lock().unwrap() = Some(info);
+                        }
+                        Err(err) => {
+                            ui.set_update_sidebar_label(SharedString::from(format!(
+                                "{CURRENT_VERSION} - latest version"
+                            )));
+                            ui.set_update_status_text(SharedString::from(
+                                "Could not check for updates right now.",
+                            ));
+                            ui.set_update_error(SharedString::from(err.to_string()));
+                        }
+                    }
+                });
+            });
+        }
+    };
+
+    // Check automatically once at startup.
+    spawn_update_check();
+
+    {
+        let ui_weak = ui.as_weak();
+        let check = spawn_update_check.clone();
+        ui.on_open_update_dialog(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_show_update_dialog(true);
+                if !ui.get_update_available() && !ui.get_update_checking() && !ui.get_update_ready() {
+                    check();
+                }
+            }
+        });
+    }
+    {
+        let check = spawn_update_check;
+        ui.on_check_for_updates(move || {
+            check();
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let rt = Arc::clone(&runtime);
+        let info_slot = Arc::clone(&update_info_slot);
+        let dl_path_slot = Arc::clone(&downloaded_update_path);
+        let updates_dir = data_dir.join("updates");
+        ui.on_start_update_download(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let asset = info_slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|i| i.asset.clone());
+            let Some(asset) = asset else {
+                if let Some(url) = info_slot.lock().unwrap().as_ref().map(|i| i.release_url.clone()) {
+                    open_url_in_browser(&url);
+                }
+                return;
+            };
+
+            ui.set_update_downloading(true);
+            ui.set_update_ready(false);
+            ui.set_update_progress(0.0);
+            ui.set_update_progress_text(SharedString::from("Starting download…"));
+            ui.set_update_error(SharedString::from(""));
+
+            let ui_w = ui_weak.clone();
+            let path_slot = Arc::clone(&dl_path_slot);
+            let dir = updates_dir.clone();
+            rt.spawn(async move {
+                let mut last_pct: i32 = -1;
+                let ui_prog = ui_w.clone();
+                let res = download_update(&asset, &dir, move |done, total| {
+                    let frac = if total > 0 {
+                        (done as f64 / total as f64).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
+                    let pct = (frac * 100.0) as i32;
+                    if pct != last_pct {
+                        last_pct = pct;
+                        let text = if total > 0 {
+                            format!("{} / {} ({pct}%)", format_bytes(done), format_bytes(total))
+                        } else {
+                            format_bytes(done)
+                        };
+                        let u = ui_prog.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = u.upgrade() {
+                                ui.set_update_progress(frac);
+                                ui.set_update_progress_text(SharedString::from(text));
+                            }
+                        });
+                    }
+                })
+                .await;
+
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = ui_w.upgrade() else {
+                        return;
+                    };
+                    ui.set_update_downloading(false);
+                    match res {
+                        Ok(path) => {
+                            *path_slot.lock().unwrap() = Some(path.clone());
+                            ui.set_update_progress(1.0);
+                            ui.set_update_ready(true);
+                            ui.set_update_progress_text(SharedString::from(format!(
+                                "Downloaded: {}",
+                                path.display()
+                            )));
+                            ui.set_update_status_text(SharedString::from(
+                                "Update downloaded and ready to apply.",
+                            ));
+                        }
+                        Err(err) => {
+                            ui.set_update_error(SharedString::from(err.to_string()));
+                            ui.set_update_progress_text(SharedString::from("Download failed."));
+                        }
+                    }
+                });
+            });
+        });
+    }
+    {
+        let dl_path_slot = Arc::clone(&downloaded_update_path);
+        ui.on_apply_update(move || {
+            let Some(path) = dl_path_slot.lock().unwrap().clone() else {
+                return;
+            };
+            apply_downloaded_update(&path);
+        });
+    }
+    {
+        let info_slot = Arc::clone(&update_info_slot);
+        ui.on_open_update_release_page(move || {
+            let url = info_slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|i| i.release_url.clone())
+                .unwrap_or_else(|| {
+                    "https://github.com/mjdelro/md-download-manager/releases".to_string()
+                });
+            open_url_in_browser(&url);
         });
     }
 
@@ -1263,6 +1466,45 @@ fn format_bytes(bytes: u64) -> String {
 
 fn format_speed(bps: u64) -> String {
     format!("{}/s", format_bytes(bps))
+}
+
+fn open_url_in_browser(url: &str) {
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+}
+
+fn apply_downloaded_update(path: &std::path::Path) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(appimage) = std::env::var("APPIMAGE") {
+            let target = std::path::PathBuf::from(appimage);
+            if std::fs::copy(path, &target).is_ok() {
+                let _ = std::process::Command::new(&target).spawn();
+                let _ = slint::quit_event_loop();
+                return;
+            }
+        }
+        if path.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("appimage")).unwrap_or(false) {
+            if std::process::Command::new(path).spawn().is_ok() {
+                let _ = slint::quit_event_loop();
+                return;
+            }
+        }
+        platform::show_in_folder(path);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("msiexec").args(["/i"]).arg(path).spawn();
+        let _ = slint::quit_event_loop();
+    }
 }
 
 fn push_browser_items(ui: &MainWindow, list: &[(extensions::BrowserTarget, bool)]) {
