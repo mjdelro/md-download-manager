@@ -17,7 +17,7 @@
 | **Linux (x86_64)** | AppImage | [MDDownloadManager-0.1.0-x86_64.AppImage](https://github.com/mjdelro/md-download-manager/releases/latest/download/MDDownloadManager-0.1.0-x86_64.AppImage) |
 | **Windows (x64)** | MSI Installer | [MDDownloadManager-0.1.0-x64.msi](https://github.com/mjdelro/md-download-manager/releases/latest/download/MDDownloadManager-0.1.0-x64.msi) |
 | **macOS (Apple Silicon)** | DMG | [MDDownloadManager-0.1.0-arm64.dmg](https://github.com/mjdelro/md-download-manager/releases/latest/download/MDDownloadManager-0.1.0-arm64.dmg) |
-| **Firefox / Chrome** | Extension (`.xpi` / unpacked) | [md-download-manager-0.1.0.xpi](https://github.com/mjdelro/md-download-manager/releases/latest/download/md-download-manager-0.1.0.xpi) |
+| **Firefox (Signed)** | Signed XPI | [md-download-manager-0.1.0-signed.xpi](https://github.com/mjdelro/md-download-manager/releases/latest/download/md-download-manager-0.1.0-signed.xpi) |
 
 Browse all versions on the [Releases page](https://github.com/mjdelro/md-download-manager/releases).
 
@@ -71,9 +71,10 @@ Browse all versions on the [Releases page](https://github.com/mjdelro/md-downloa
 
 The desktop app exposes a loopback API on `http://127.0.0.1:15151`.
 
-### Firefox (121+)
-1. Open `about:debugging#/runtime/this-firefox`.
-2. Click **Load Temporary Add-on…** and select `extension/manifest.json` (or the `.xpi` from Releases).
+### Firefox (140+)
+Install permanently using the Mozilla-signed add-on from [Releases](https://github.com/mjdelro/md-download-manager/releases/latest/download/md-download-manager-0.1.0-signed.xpi) (open the downloaded `.xpi` in Firefox or drag it into `about:addons`).
+
+For development, you can also open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** and select `extension/manifest.json`.
 
 ### Chrome / Edge / Brave
 1. Open `chrome://extensions` and enable **Developer mode**.
