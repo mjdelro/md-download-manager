@@ -1,9 +1,9 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="MD Download Manager"
-           Manufacturer="MD Download Manager"
+           Manufacturer="mjdelro"
            Version="$(Version)"
            UpgradeCode="7C8F1A4B-9D2E-4A31-B6C5-1E9A0D2F4B8C"
-           Scope="perMachine">
+           Scope="perUser">
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
@@ -12,12 +12,19 @@
 
     <Feature Id="MainFeature" Title="MD Download Manager" Level="1">
       <ComponentGroupRef Id="AppComponents" />
+      <ComponentGroupRef Id="ExtensionComponents" />
       <ComponentRef Id="StartMenuShortcut" />
       <ComponentRef Id="DesktopShortcut" />
     </Feature>
 
-    <StandardDirectory Id="ProgramFiles6432Folder">
-      <Directory Id="INSTALLFOLDER" Name="MD Download Manager" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="MD Download Manager">
+          <Directory Id="ExtensionFolder" Name="extension">
+            <Directory Id="ExtensionIconsFolder" Name="icons" />
+          </Directory>
+        </Directory>
+      </Directory>
     </StandardDirectory>
 
     <StandardDirectory Id="ProgramMenuFolder">
@@ -28,7 +35,27 @@
 
     <ComponentGroup Id="AppComponents" Directory="INSTALLFOLDER">
       <Component Id="MainExecutable" Guid="3D1E5F7A-2B4C-4E6A-9F8D-0C1B2A3D4E5F">
-        <File Id="MdGuiExe" Source="target\release\md-gui.exe" KeyPath="yes" />
+        <File Id="MdGuiExe" Source="target\release\md-gui.exe" />
+        <RegistryValue Root="HKCU" Key="Software\MDDownloadManager" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="ExtensionComponents">
+      <Component Id="ExtRootFiles" Directory="ExtensionFolder" Guid="A1B2C3D4-5E6F-4A7B-8C9D-0E1F2A3B4C5D">
+        <File Id="ExtManifest" Source="extension\manifest.json" />
+        <File Id="ExtBackground" Source="extension\background.js" />
+        <File Id="ExtContentJs" Source="extension\content.js" />
+        <File Id="ExtContentCss" Source="extension\content.css" />
+        <File Id="ExtPopupHtml" Source="extension\popup.html" />
+        <File Id="ExtPopupCss" Source="extension\popup.css" />
+        <File Id="ExtPopupJs" Source="extension\popup.js" />
+        <RegistryValue Root="HKCU" Key="Software\MDDownloadManager" Name="ExtensionRoot" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="ExtIconFiles" Directory="ExtensionIconsFolder" Guid="B2C3D4E5-6F7A-4B8C-9D0E-1F2A3B4C5D6E">
+        <File Id="ExtIcon16" Source="extension\icons\icon16.png" />
+        <File Id="ExtIcon48" Source="extension\icons\icon48.png" />
+        <File Id="ExtIcon128" Source="extension\icons\icon128.png" />
+        <RegistryValue Root="HKCU" Key="Software\MDDownloadManager" Name="ExtensionIcons" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 

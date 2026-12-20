@@ -28,20 +28,37 @@ pub fn available_disk_bytes(dir: &Path) -> Option<u64> {
 
     #[cfg(windows)]
     {
-        let target = check_dir.to_string_lossy();
-        let drive = target.chars().next()?;
-        if !drive.is_ascii_alphabetic() {
-            return None;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lp_directory_name: *const u16,
+                lp_free_bytes_available_to_caller: *mut u64,
+                lp_total_number_of_bytes: *mut u64,
+                lp_total_number_of_free_bytes: *mut u64,
+            ) -> i32;
         }
-        let script = format!("(Get-PSDrive -Name '{drive}').Free");
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
+
+        let wide: Vec<u16> = check_dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_avail: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_avail,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            Some(free_avail)
+        } else {
+            None
         }
-        String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok()
     }
 }
 

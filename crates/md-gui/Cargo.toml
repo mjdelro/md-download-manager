@@ -21,3 +21,6 @@ ksni = { version = "0.3", default-features = false, features = ["async-io"] }
 
 [build-dependencies]
 slint-build = "1.9"
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"

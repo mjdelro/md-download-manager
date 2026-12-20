@@ -54,6 +54,14 @@ Browse all versions on the [Releases page](https://github.com/mjdelro/md-downloa
 > ./MDDownloadManager-0.2.5-beta-x86_64.AppImage
 > ```
 
+### Code Signing Policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- **Maintainers & Approvers:** [mjdelro](https://github.com/mjdelro)
+- **Build System:** All release artifacts are built reproducibly from this repository via GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
+- **Privacy Policy:** See [PRIVACY.md](PRIVACY.md).
+
 ---
 
 ## Features

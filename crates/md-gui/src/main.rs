@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod extensions;
 mod platform;
 mod tray;
@@ -1536,19 +1538,52 @@ fn open_url_in_browser(url: &str) {
 fn apply_downloaded_update(path: &std::path::Path) {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(appimage) = std::env::var("APPIMAGE") {
-            let target = std::path::PathBuf::from(appimage);
-            if std::fs::copy(path, &target).is_ok() {
-                let _ = std::process::Command::new(&target).spawn();
-                let _ = slint::quit_event_loop();
-                return;
+        use std::os::unix::fs::PermissionsExt;
+
+        let target = std::env::var("APPIMAGE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::current_exe().ok());
+
+        if let Some(target_path) = target {
+            if let Some(parent) = target_path.parent() {
+                let tmp = parent.join(format!(
+                    ".{}.update-tmp",
+                    target_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("md-download-manager")
+                ));
+                if std::fs::copy(path, &tmp).is_ok() {
+                    if let Ok(meta) = std::fs::metadata(&tmp) {
+                        let mut perms = meta.permissions();
+                        perms.set_mode(0o755);
+                        let _ = std::fs::set_permissions(&tmp, perms);
+                    }
+                    if std::fs::rename(&tmp, &target_path).is_ok() {
+                        // Wait briefly so this process exits and frees port 15151 before relaunching.
+                        let _ = std::process::Command::new("sh")
+                            .args(["-c", "sleep 1; exec \"$1\"", "_", &target_path.to_string_lossy()])
+                            .spawn();
+                        let _ = slint::quit_event_loop();
+                        return;
+                    }
+                    let _ = std::fs::remove_file(&tmp);
+                }
             }
         }
-        if path.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("appimage")).unwrap_or(false) {
-            if std::process::Command::new(path).spawn().is_ok() {
-                let _ = slint::quit_event_loop();
-                return;
-            }
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.eq_ignore_ascii_case("appimage"))
+            .unwrap_or(false)
+        {
+            let _ = std::process::Command::new("sh")
+                .args(["-c", "sleep 1; exec \"$1\"", "_", &path.to_string_lossy()])
+                .spawn();
+            let _ = slint::quit_event_loop();
+            return;
         }
         platform::show_in_folder(path);
     }

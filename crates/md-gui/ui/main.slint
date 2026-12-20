@@ -1761,7 +1761,7 @@ export component MainWindow inherits Window {
 
                     HorizontalLayout {
                         alignment: end;
-                        spacing: 10px;
+                        spacing: 8px;
                         Button {
                             text: "Cancel";
                             clicked => { root.show-cat-ext-dialog = false; }
@@ -1945,7 +1945,7 @@ export component MainWindow inherits Window {
 
                     HorizontalLayout {
                         alignment: end;
-                        spacing: 10px;
+                        spacing: 8px;
                         Button {
                             text: "Cancel";
                             clicked => { root.show-add-dialog = false; }
@@ -2004,7 +2004,7 @@ export component MainWindow inherits Window {
 
                     HorizontalLayout {
                         alignment: end;
-                        spacing: 10px;
+                        spacing: 8px;
                         Button {
                             text: "Cancel";
                             clicked => { root.show-batch-dialog = false; }
@@ -2065,7 +2065,7 @@ export component MainWindow inherits Window {
 
                     HorizontalLayout {
                         alignment: end;
-                        spacing: 10px;
+                        spacing: 8px;
                         Button {
                             text: "Cancel";
                             clicked => { root.show-refresh-dialog = false; }
@@ -2116,7 +2116,7 @@ export component MainWindow inherits Window {
 
                     HorizontalLayout {
                         alignment: end;
-                        spacing: 10px;
+                        spacing: 8px;
                         Button {
                             text: "Cancel";
                             clicked => { root.show-redownload-dialog = false; }
@@ -2253,7 +2253,7 @@ export component MainWindow inherits Window {
 
                     HorizontalLayout {
                         alignment: end;
-                        spacing: 10px;
+                        spacing: 8px;
                         Button {
                             text: root.ext-install-done ? "Close" : "Cancel";
                             clicked => { root.show-ext-install-dialog = false; }
@@ -2274,7 +2274,7 @@ export component MainWindow inherits Window {
             TouchArea {}
 
             Rectangle {
-                width: 480px;
+                width: 560px;
                 height: 290px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
@@ -2364,7 +2364,7 @@ export component MainWindow inherits Window {
 
                     HorizontalLayout {
                         alignment: end;
-                        spacing: 10px;
+                        spacing: 8px;
 
                         if root.update-available && !root.update-downloading && !root.update-ready: Button {
                             text: "Release Page";
