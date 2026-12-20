@@ -155,6 +155,11 @@ async fn adaptive_segmented_download_matches_payload() {
             queue_id: None,
             max_connections: Some(4),
             expected_sha256: None,
+            referer: None,
+            cookie: None,
+            user_agent: None,
+            mirror_urls: Vec::new(),
+            allow_duplicate: true,
             start_immediately: true,
         })
         .unwrap();
@@ -198,6 +203,11 @@ async fn single_connection_fallback_without_range() {
             queue_id: None,
             max_connections: Some(4),
             expected_sha256: None,
+            referer: None,
+            cookie: None,
+            user_agent: None,
+            mirror_urls: Vec::new(),
+            allow_duplicate: true,
             start_immediately: true,
         })
         .unwrap();
@@ -262,6 +272,11 @@ async fn pause_and_resume_preserves_progress_and_completes() {
             queue_id: None,
             max_connections: Some(2),
             expected_sha256: None,
+            referer: None,
+            cookie: None,
+            user_agent: None,
+            mirror_urls: Vec::new(),
+            allow_duplicate: true,
             start_immediately: true,
         })
         .unwrap();
@@ -357,6 +372,11 @@ async fn rate_limit_429_backs_off_and_records_host_cap() {
             queue_id: None,
             max_connections: Some(4),
             expected_sha256: None,
+            referer: None,
+            cookie: None,
+            user_agent: None,
+            mirror_urls: Vec::new(),
+            allow_duplicate: true,
             start_immediately: true,
         })
         .unwrap();
@@ -416,6 +436,11 @@ async fn verification_checks_sha256_match_and_mismatch() {
             queue_id: None,
             max_connections: Some(2),
             expected_sha256: Some(format!("sha256:{}", expected_hex.to_uppercase())),
+            referer: None,
+            cookie: None,
+            user_agent: None,
+            mirror_urls: Vec::new(),
+            allow_duplicate: true,
             start_immediately: true,
         })
         .unwrap();
@@ -446,6 +471,11 @@ async fn verification_checks_sha256_match_and_mismatch() {
             queue_id: None,
             max_connections: Some(2),
             expected_sha256: Some("0".repeat(64)),
+            referer: None,
+            cookie: None,
+            user_agent: None,
+            mirror_urls: Vec::new(),
+            allow_duplicate: true,
             start_immediately: true,
         })
         .unwrap();
@@ -553,4 +583,124 @@ fn category_detection_and_batch_range_expansion() {
             "https://example.com/single.wav",
         ]
     );
+}
+
+#[tokio::test]
+async fn duplicate_url_detection_and_host_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let mgr = DownloadManager::new(db, EngineConfig::default()).unwrap();
+
+    // Save & retrieve a HostRule
+    let rule = md_core::HostRule {
+        host: "cdn.example.com".to_string(),
+        max_concurrent_downloads: Some(2),
+        max_connections_per_file: Some(4),
+        referer: Some("https://example.com/".to_string()),
+        cookie: Some("session=abc".to_string()),
+        user_agent: Some("CustomUA/1.0".to_string()),
+    };
+    mgr.set_host_rule(&rule).unwrap();
+    let loaded = mgr.get_host_rule("cdn.example.com").unwrap().unwrap();
+    assert_eq!(loaded.max_connections_per_file, Some(4));
+    assert_eq!(loaded.referer.as_deref(), Some("https://example.com/"));
+
+    let first = mgr
+        .add_download(AddDownloadRequest {
+            url: "https://cdn.example.com/file.bin#top".to_string(),
+            save_dir: dir.path().to_path_buf(),
+            filename: Some("file.bin".to_string()),
+            queue_id: None,
+            max_connections: None,
+            expected_sha256: None,
+            referer: None,
+            cookie: None,
+            user_agent: None,
+            mirror_urls: Vec::new(),
+            allow_duplicate: false,
+            start_immediately: false,
+        })
+        .unwrap();
+    assert_eq!(first.max_connections, 4);
+    assert_eq!(first.referer.as_deref(), Some("https://example.com/"));
+
+    // Same URL without fragment must trigger DuplicateUrl
+    let dup = mgr.add_download(AddDownloadRequest {
+        url: "https://cdn.example.com/file.bin".to_string(),
+        save_dir: dir.path().to_path_buf(),
+        filename: None,
+        queue_id: None,
+        max_connections: None,
+        expected_sha256: None,
+        referer: None,
+        cookie: None,
+        user_agent: None,
+        mirror_urls: Vec::new(),
+        allow_duplicate: false,
+        start_immediately: false,
+    });
+    assert!(matches!(dup, Err(md_core::CoreError::DuplicateUrl { .. })));
+
+    // Explicitly allowing duplicates succeeds
+    let allowed = mgr.add_download(AddDownloadRequest {
+        url: "https://cdn.example.com/file.bin".to_string(),
+        save_dir: dir.path().to_path_buf(),
+        filename: None,
+        queue_id: None,
+        max_connections: None,
+        expected_sha256: None,
+        referer: None,
+        cookie: None,
+        user_agent: None,
+        mirror_urls: Vec::new(),
+        allow_duplicate: true,
+        start_immediately: false,
+    });
+    assert!(allowed.is_ok());
+}
+
+#[test]
+fn multi_format_checksum_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hello.txt");
+    std::fs::write(&path, b"hello").unwrap();
+
+    // Known hashes for "hello":
+    // MD5:   5d41402abc4b2a76b9719d911017c592
+    // SHA-1: aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d
+    // CRC32: 3610a686
+    let segs = vec![md_core::SegmentRecord {
+        id: 1,
+        download_id: "d".to_string(),
+        start_byte: 0,
+        cursor_byte: 5,
+        end_byte: Some(5),
+        state: md_core::SegmentState::Completed,
+    }];
+
+    let r_md5 = md_core::verify_downloaded_file(
+        &path,
+        Some(5),
+        Some("5d41402abc4b2a76b9719d911017c592"),
+        &segs,
+    )
+    .unwrap();
+    assert_eq!(r_md5.checksum_ok, Some(true));
+
+    let r_sha1 = md_core::verify_downloaded_file(
+        &path,
+        Some(5),
+        Some("sha1:aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"),
+        &segs,
+    )
+    .unwrap();
+    assert_eq!(r_sha1.checksum_ok, Some(true));
+
+    let r_crc = md_core::verify_downloaded_file(&path, Some(5), Some("crc32:3610a686"), &segs)
+        .unwrap();
+    assert_eq!(r_crc.checksum_ok, Some(true));
+
+    let r_bad = md_core::verify_downloaded_file(&path, Some(5), Some("crc32:deadbeef"), &segs)
+        .unwrap();
+    assert_eq!(r_bad.checksum_ok, Some(false));
 }

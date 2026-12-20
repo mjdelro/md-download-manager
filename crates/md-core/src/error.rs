@@ -32,6 +32,12 @@ pub enum CoreError {
     #[error("download paused")]
     Paused,
 
+    #[error("duplicate url (already exists as {existing_id})")]
+    DuplicateUrl { existing_id: String },
+
+    #[error("insufficient disk space (need {required} bytes, {available} bytes free)")]
+    InsufficientDiskSpace { required: u64, available: u64 },
+
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
 }

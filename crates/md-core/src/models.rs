@@ -153,6 +153,14 @@ pub struct DownloadRecord {
     pub expected_sha256: Option<String>,
     pub actual_sha256: Option<String>,
     pub verification_status: VerificationStatus,
+    #[serde(default)]
+    pub referer: Option<String>,
+    #[serde(default)]
+    pub cookie: Option<String>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub mirror_urls: Vec<String>,
     pub error_message: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -181,6 +189,14 @@ pub struct DownloadSnapshot {
     pub expected_sha256: Option<String>,
     pub actual_sha256: Option<String>,
     pub verification_status: VerificationStatus,
+    #[serde(default)]
+    pub referer: Option<String>,
+    #[serde(default)]
+    pub cookie: Option<String>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub mirror_urls: Vec<String>,
     pub error_message: Option<String>,
     pub created_at: DateTime<Utc>,
     pub segments: Vec<SegmentSnapshot>,
@@ -263,6 +279,42 @@ pub struct HostLimit {
     pub expires_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HostRule {
+    pub host: String,
+    pub max_concurrent_downloads: Option<u32>,
+    pub max_connections_per_file: Option<u32>,
+    pub referer: Option<String>,
+    pub cookie: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RequestHeaders {
+    pub referer: Option<String>,
+    pub cookie: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+impl RequestHeaders {
+    pub fn resolve(dl: &DownloadRecord, rule: Option<&HostRule>) -> Self {
+        Self {
+            referer: dl
+                .referer
+                .clone()
+                .or_else(|| rule.and_then(|r| r.referer.clone())),
+            cookie: dl
+                .cookie
+                .clone()
+                .or_else(|| rule.and_then(|r| r.cookie.clone())),
+            user_agent: dl
+                .user_agent
+                .clone()
+                .or_else(|| rule.and_then(|r| r.user_agent.clone())),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     /// Default max connections per download.
@@ -285,6 +337,12 @@ pub struct EngineConfig {
     pub host_limit_ttl: Duration,
     /// User-Agent header sent with requests.
     pub user_agent: String,
+    /// Optional HTTP/HTTPS/SOCKS5 proxy URL (e.g. `http://127.0.0.1:8080` or `socks5://127.0.0.1:1080`).
+    pub proxy_url: Option<String>,
+    /// Optional comma-separated hosts to bypass the proxy (e.g. `localhost,127.0.0.1`).
+    pub proxy_bypass: Option<String>,
+    /// Verify a 4 KiB overlap window when resuming without ETag/Last-Modified.
+    pub verify_resume_overlap: bool,
 }
 
 impl Default for EngineConfig {
@@ -299,7 +357,10 @@ impl Default for EngineConfig {
             snapshot_interval: Duration::from_millis(100),
             max_segment_retries: 5,
             host_limit_ttl: Duration::from_secs(24 * 3600),
-            user_agent: "MD-Download-Manager/0.1".to_string(),
+            user_agent: "MD-Download-Manager/0.2".to_string(),
+            proxy_url: None,
+            proxy_bypass: None,
+            verify_resume_overlap: true,
         }
     }
 }

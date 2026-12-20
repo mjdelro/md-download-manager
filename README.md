@@ -5,12 +5,12 @@
 <h1 align="center">MD Download Manager</h1>
 
 <p align="center">
-  <strong>v0.2.2 BETA</strong> — A fast, lightweight native desktop download manager written in Rust and Slint.
+  <strong>v0.2.3 BETA</strong> — A fast, lightweight native desktop download manager written in Rust and Slint.
 </p>
 
 <p align="center">
-  <a href="https://github.com/mjdelro/md-download-manager/releases/tag/v0.2.2-beta">
-    <img src="https://img.shields.io/badge/release-v0.2.2--beta-6c9ed4?style=for-the-badge" alt="Release v0.2.2-beta" />
+  <a href="https://github.com/mjdelro/md-download-manager/releases/tag/v0.2.3-beta">
+    <img src="https://img.shields.io/badge/release-v0.2.3--beta-6c9ed4?style=for-the-badge" alt="Release v0.2.3-beta" />
   </a>
   <a href="https://github.com/mjdelro/md-download-manager/actions/workflows/release.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/mjdelro/md-download-manager/release.yml?style=for-the-badge&label=build" alt="Build Status" />
@@ -41,17 +41,17 @@
 
 | Platform | Package | Link |
 |---|---|---|
-| **Linux (x86_64)** | AppImage | [MDDownloadManager-0.2.2-beta-x86_64.AppImage](https://github.com/mjdelro/md-download-manager/releases/download/v0.2.2-beta/MDDownloadManager-0.2.2-beta-x86_64.AppImage) |
-| **Windows (x64)** | MSI Installer | [MDDownloadManager-0.2.2-x64.msi](https://github.com/mjdelro/md-download-manager/releases/download/v0.2.2-beta/MDDownloadManager-0.2.2-x64.msi) |
-| **macOS (Apple Silicon)** | DMG | [MDDownloadManager-0.2.2-beta-arm64.dmg](https://github.com/mjdelro/md-download-manager/releases/download/v0.2.2-beta/MDDownloadManager-0.2.2-beta-arm64.dmg) |
+| **Linux (x86_64)** | AppImage | [MDDownloadManager-0.2.3-beta-x86_64.AppImage](https://github.com/mjdelro/md-download-manager/releases/download/v0.2.3-beta/MDDownloadManager-0.2.3-beta-x86_64.AppImage) |
+| **Windows (x64)** | MSI Installer | [MDDownloadManager-0.2.3-x64.msi](https://github.com/mjdelro/md-download-manager/releases/download/v0.2.3-beta/MDDownloadManager-0.2.3-x64.msi) |
+| **macOS (Apple Silicon)** | DMG | [MDDownloadManager-0.2.3-beta-arm64.dmg](https://github.com/mjdelro/md-download-manager/releases/download/v0.2.3-beta/MDDownloadManager-0.2.3-beta-arm64.dmg) |
 | **Firefox (Signed)** | Signed XPI | [md-download-manager-0.1.0-signed.xpi](https://github.com/mjdelro/md-download-manager/releases/download/v0.1.0/md-download-manager-0.1.0-signed.xpi) |
 
 Browse all versions on the [Releases page](https://github.com/mjdelro/md-download-manager/releases).
 
 > **Linux AppImage quick start:**
 > ```bash
-> chmod +x MDDownloadManager-0.2.2-beta-x86_64.AppImage
-> ./MDDownloadManager-0.2.2-beta-x86_64.AppImage
+> chmod +x MDDownloadManager-0.2.3-beta-x86_64.AppImage
+> ./MDDownloadManager-0.2.3-beta-x86_64.AppImage
 > ```
 
 ---

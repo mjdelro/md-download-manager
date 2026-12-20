@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::category::Category;
 use crate::error::{CoreError, Result};
 use crate::models::{
-    DownloadRecord, DownloadStatus, HostLimit, QueueRecord, ScheduleRule, SegmentRecord,
+    DownloadRecord, DownloadStatus, HostLimit, HostRule, QueueRecord, ScheduleRule, SegmentRecord,
     SegmentState, VerificationStatus,
 };
 
@@ -106,6 +106,15 @@ impl Database {
             CREATE TABLE IF NOT EXISTS category_extensions (
                 category TEXT PRIMARY KEY,
                 extensions_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS host_rules (
+                host TEXT PRIMARY KEY,
+                max_concurrent_downloads INTEGER,
+                max_connections_per_file INTEGER,
+                referer TEXT,
+                cookie TEXT,
+                user_agent TEXT
             );",
         )?;
 
@@ -125,6 +134,13 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE downloads ADD COLUMN category TEXT NOT NULL DEFAULT 'general'",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE downloads ADD COLUMN referer TEXT", []);
+        let _ = conn.execute("ALTER TABLE downloads ADD COLUMN cookie TEXT", []);
+        let _ = conn.execute("ALTER TABLE downloads ADD COLUMN user_agent TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE downloads ADD COLUMN mirror_urls_json TEXT NOT NULL DEFAULT '[]'",
             [],
         );
         Ok(())
@@ -200,14 +216,16 @@ impl Database {
     }
 
     pub fn insert_download(&self, dl: &DownloadRecord) -> Result<()> {
+        let mirrors_json = serde_json::to_string(&dl.mirror_urls).unwrap_or_else(|_| "[]".to_string());
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute(
             "INSERT INTO downloads (
                 id, url, host, filename, save_dir, queue_id, status,
                 total_bytes, downloaded_bytes, supports_range, etag, last_modified,
                 max_connections, speed_limit_bps, expected_sha256, actual_sha256,
-                verification_status, category, error_message, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                verification_status, category, error_message, created_at, updated_at,
+                referer, cookie, user_agent, mirror_urls_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
             params![
                 dl.id,
                 dl.url,
@@ -230,12 +248,17 @@ impl Database {
                 dl.error_message,
                 dl.created_at.to_rfc3339(),
                 dl.updated_at.to_rfc3339(),
+                dl.referer,
+                dl.cookie,
+                dl.user_agent,
+                mirrors_json,
             ],
         )?;
         Ok(())
     }
 
     pub fn update_download(&self, dl: &DownloadRecord) -> Result<()> {
+        let mirrors_json = serde_json::to_string(&dl.mirror_urls).unwrap_or_else(|_| "[]".to_string());
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute(
             "UPDATE downloads SET
@@ -243,7 +266,8 @@ impl Database {
                 status = ?7, total_bytes = ?8, downloaded_bytes = ?9, supports_range = ?10,
                 etag = ?11, last_modified = ?12, max_connections = ?13, speed_limit_bps = ?14,
                 expected_sha256 = ?15, actual_sha256 = ?16, verification_status = ?17,
-                category = ?18, error_message = ?19, updated_at = ?20
+                category = ?18, error_message = ?19, updated_at = ?20,
+                referer = ?21, cookie = ?22, user_agent = ?23, mirror_urls_json = ?24
              WHERE id = ?1",
             params![
                 dl.id,
@@ -266,6 +290,10 @@ impl Database {
                 dl.category.as_str(),
                 dl.error_message,
                 Utc::now().to_rfc3339(),
+                dl.referer,
+                dl.cookie,
+                dl.user_agent,
+                mirrors_json,
             ],
         )?;
         Ok(())
@@ -296,7 +324,8 @@ impl Database {
             "SELECT id, url, host, filename, save_dir, queue_id, status,
                     total_bytes, downloaded_bytes, supports_range, etag, last_modified,
                     max_connections, speed_limit_bps, expected_sha256, actual_sha256,
-                    verification_status, category, error_message, created_at, updated_at
+                    verification_status, category, error_message, created_at, updated_at,
+                    referer, cookie, user_agent, mirror_urls_json
              FROM downloads WHERE id = ?1",
         )?;
         stmt.query_row(params![id], row_to_download)
@@ -310,12 +339,85 @@ impl Database {
             "SELECT id, url, host, filename, save_dir, queue_id, status,
                     total_bytes, downloaded_bytes, supports_range, etag, last_modified,
                     max_connections, speed_limit_bps, expected_sha256, actual_sha256,
-                    verification_status, category, error_message, created_at, updated_at
+                    verification_status, category, error_message, created_at, updated_at,
+                    referer, cookie, user_agent, mirror_urls_json
              FROM downloads ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], row_to_download)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(CoreError::from)
+    }
+
+    pub fn upsert_host_rule(&self, rule: &HostRule) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO host_rules (host, max_concurrent_downloads, max_connections_per_file, referer, cookie, user_agent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(host) DO UPDATE SET
+                max_concurrent_downloads = excluded.max_concurrent_downloads,
+                max_connections_per_file = excluded.max_connections_per_file,
+                referer = excluded.referer,
+                cookie = excluded.cookie,
+                user_agent = excluded.user_agent",
+            params![
+                rule.host.to_ascii_lowercase(),
+                rule.max_concurrent_downloads.map(|v| v as i64),
+                rule.max_connections_per_file.map(|v| v as i64),
+                rule.referer,
+                rule.cookie,
+                rule.user_agent,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_host_rule(&self, host: &str) -> Result<Option<HostRule>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT host, max_concurrent_downloads, max_connections_per_file, referer, cookie, user_agent
+             FROM host_rules WHERE host = ?1",
+        )?;
+        stmt.query_row(params![host.to_ascii_lowercase()], |row| {
+            Ok(HostRule {
+                host: row.get(0)?,
+                max_concurrent_downloads: row.get::<_, Option<i64>>(1)?.map(|v| v.max(1) as u32),
+                max_connections_per_file: row.get::<_, Option<i64>>(2)?.map(|v| v.max(1) as u32),
+                referer: row.get(3)?,
+                cookie: row.get(4)?,
+                user_agent: row.get(5)?,
+            })
+        })
+        .optional()
+        .map_err(CoreError::from)
+    }
+
+    pub fn list_host_rules(&self) -> Result<Vec<HostRule>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT host, max_concurrent_downloads, max_connections_per_file, referer, cookie, user_agent
+             FROM host_rules ORDER BY host ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(HostRule {
+                host: row.get(0)?,
+                max_concurrent_downloads: row.get::<_, Option<i64>>(1)?.map(|v| v.max(1) as u32),
+                max_connections_per_file: row.get::<_, Option<i64>>(2)?.map(|v| v.max(1) as u32),
+                referer: row.get(3)?,
+                cookie: row.get(4)?,
+                user_agent: row.get(5)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(CoreError::from)
+    }
+
+    pub fn delete_host_rule(&self, host: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "DELETE FROM host_rules WHERE host = ?1",
+            params![host.to_ascii_lowercase()],
+        )?;
+        Ok(())
     }
 
     pub fn delete_completed_records(&self) -> Result<usize> {
@@ -536,6 +638,8 @@ fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> 
     } else {
         Category::parse(&raw_cat)
     };
+    let mirrors_json: String = row.get(24)?;
+    let mirror_urls: Vec<String> = serde_json::from_str(&mirrors_json).unwrap_or_default();
     Ok(DownloadRecord {
         id: row.get(0)?,
         url: row.get(1)?,
@@ -555,6 +659,10 @@ fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> 
         expected_sha256: row.get(14)?,
         actual_sha256: row.get(15)?,
         verification_status: VerificationStatus::parse(&row.get::<_, String>(16)?),
+        referer: row.get(21)?,
+        cookie: row.get(22)?,
+        user_agent: row.get(23)?,
+        mirror_urls,
         error_message: row.get(18)?,
         created_at: parse_dt(&created_str),
         updated_at: parse_dt(&updated_str),

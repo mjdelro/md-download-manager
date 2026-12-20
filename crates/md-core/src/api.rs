@@ -37,6 +37,13 @@ pub struct ApiAddRequest {
     pub queue_id: Option<String>,
     pub max_connections: Option<u32>,
     pub expected_sha256: Option<String>,
+    pub referer: Option<String>,
+    pub cookie: Option<String>,
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub mirror_urls: Vec<String>,
+    #[serde(default)]
+    pub allow_duplicate: bool,
     #[serde(default = "default_true")]
     pub start_immediately: bool,
 }
@@ -136,11 +143,24 @@ async fn handle_add(
         queue_id: req.queue_id,
         max_connections: req.max_connections,
         expected_sha256: req.expected_sha256,
+        referer: req.referer,
+        cookie: req.cookie,
+        user_agent: req.user_agent,
+        mirror_urls: req.mirror_urls,
+        allow_duplicate: req.allow_duplicate,
         start_immediately: req.start_immediately,
     };
 
     match state.manager.add_download(add_req) {
         Ok(rec) => (StatusCode::CREATED, Json(rec)).into_response(),
+        Err(crate::error::CoreError::DuplicateUrl { existing_id }) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "duplicate": true,
+                "existing_id": existing_id
+            })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(ErrorBody {

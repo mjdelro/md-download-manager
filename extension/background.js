@@ -87,8 +87,20 @@ async function pingDesktop(force = false) {
   return desktopOnline;
 }
 
-async function sendToDesktop({ url, filename, queueId, maxConnections }) {
+async function buildCookieHeader(url) {
+  if (!api.cookies?.getAll || !isHttpUrl(url)) return undefined;
+  try {
+    const cookies = await api.cookies.getAll({ url });
+    if (!Array.isArray(cookies) || cookies.length === 0) return undefined;
+    return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+  } catch {
+    return undefined;
+  }
+}
+
+async function sendToDesktop({ url, filename, queueId, maxConnections, referer, cookie, userAgent }) {
   const settings = await getSettings();
+  const resolvedCookie = cookie || (await buildCookieHeader(url));
   const payload = {
     url,
     start_immediately: true,
@@ -97,6 +109,15 @@ async function sendToDesktop({ url, filename, queueId, maxConnections }) {
   };
   if (filename) {
     payload.filename = filename;
+  }
+  if (referer) {
+    payload.referer = referer;
+  }
+  if (resolvedCookie) {
+    payload.cookie = resolvedCookie;
+  }
+  if (userAgent || globalThis.navigator?.userAgent) {
+    payload.user_agent = userAgent || globalThis.navigator.userAgent;
   }
 
   const resp = await fetch(`${API_BASE}/add`, {
@@ -210,11 +231,12 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendResponse({ ok: false, error: "non-http url" });
     return;
   }
-  sendToDesktop({ url: msg.url, filename: msg.filename })
-    .then(() => {
+  const referer = msg.referer || sender?.tab?.url || undefined;
+  sendToDesktop({ url: msg.url, filename: msg.filename, referer })
+    .then((data) => {
       desktopOnline = true;
       updateBadge().catch(() => {});
-      sendResponse({ ok: true });
+      sendResponse({ ok: true, duplicate: Boolean(data?.duplicate) });
     })
     .catch((err) => {
       desktopOnline = false;
@@ -312,9 +334,14 @@ if (api.webRequest?.onHeadersReceived) {
           }
         }
 
-        sendToDesktop({ url: details.url, filename })
-          .then(() => {
-            notifyActiveTabToast(`Sent "${filename}" to MD Download Manager`);
+        const referer = details.originUrl || details.documentUrl || undefined;
+        sendToDesktop({ url: details.url, filename, referer })
+          .then((data) => {
+            if (data?.duplicate) {
+              notifyActiveTabToast(`"${filename}" is already in MD Download Manager`);
+            } else {
+              notifyActiveTabToast(`Sent "${filename}" to MD Download Manager`);
+            }
           })
           .catch(() => {
             notifyActiveTabToast("Could not reach MD Download Manager", true);

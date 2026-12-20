@@ -1088,6 +1088,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     queue_id: None,
                     max_connections: None,
                     expected_sha256: None,
+                    referer: None,
+                    cookie: None,
+                    user_agent: None,
+                    mirror_urls: Vec::new(),
+                    allow_duplicate: false,
                     start_immediately: true,
                 });
             }
@@ -1145,6 +1150,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     Some(expected_sha256)
                 },
+                referer: None,
+                cookie: None,
+                user_agent: None,
+                mirror_urls: Vec::new(),
+                allow_duplicate: false,
                 start_immediately: start_now,
             };
 

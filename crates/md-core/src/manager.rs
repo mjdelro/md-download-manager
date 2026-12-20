@@ -16,8 +16,8 @@ use crate::engine::{infer_filename, run_download};
 use crate::error::{CoreError, Result};
 use crate::hls::{is_hls_url, run_hls_download};
 use crate::models::{
-    DownloadRecord, DownloadSnapshot, DownloadStatus, EngineConfig, QueueRecord, ScheduleRule,
-    VerificationStatus,
+    DownloadRecord, DownloadSnapshot, DownloadStatus, EngineConfig, HostRule, QueueRecord,
+    ScheduleRule, VerificationStatus,
 };
 use crate::speed::SpeedLimiter;
 use crate::verify::{normalize_sha256, verify_downloaded_file};
@@ -36,7 +36,50 @@ pub struct AddDownloadRequest {
     pub queue_id: Option<String>,
     pub max_connections: Option<u32>,
     pub expected_sha256: Option<String>,
+    pub referer: Option<String>,
+    pub cookie: Option<String>,
+    pub user_agent: Option<String>,
+    pub mirror_urls: Vec<String>,
+    pub allow_duplicate: bool,
     pub start_immediately: bool,
+}
+
+/// Normalize a URL for duplicate comparison (trims whitespace and removes `#fragment`).
+pub fn normalize_url_for_dedup(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match Url::parse(trimmed) {
+        Ok(mut u) => {
+            u.set_fragment(None);
+            u.to_string()
+        }
+        Err(_) => trimmed.split('#').next().unwrap_or(trimmed).to_string(),
+    }
+}
+
+fn build_http_client(config: &EngineConfig) -> Result<Client> {
+    let mut builder = Client::builder()
+        .user_agent(&config.user_agent)
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(15))
+        .http2_adaptive_window(true)
+        .http2_initial_stream_window_size(2 * 1024 * 1024)
+        .http2_initial_connection_window_size(8 * 1024 * 1024)
+        .pool_max_idle_per_host(32);
+
+    if let Some(ref proxy_url) = config.proxy_url {
+        let trimmed = proxy_url.trim();
+        if !trimmed.is_empty() {
+            let mut proxy = reqwest::Proxy::all(trimmed)?;
+            if let Some(ref bypass) = config.proxy_bypass {
+                if !bypass.trim().is_empty() {
+                    proxy = proxy.no_proxy(reqwest::NoProxy::from_string(bypass));
+                }
+            }
+            builder = builder.proxy(proxy);
+        }
+    }
+
+    Ok(builder.build()?)
 }
 
 #[derive(Clone)]
@@ -54,15 +97,7 @@ pub struct DownloadManager {
 
 impl DownloadManager {
     pub fn new(db: Database, config: EngineConfig) -> Result<Self> {
-        let client = Client::builder()
-            .user_agent(&config.user_agent)
-            .tcp_nodelay(true)
-            .connect_timeout(Duration::from_secs(15))
-            .http2_adaptive_window(true)
-            .http2_initial_stream_window_size(2 * 1024 * 1024)
-            .http2_initial_connection_window_size(8 * 1024 * 1024)
-            .pool_max_idle_per_host(32)
-            .build()?;
+        let client = build_http_client(&config)?;
 
         db.recover_interrupted()?;
 
@@ -153,8 +188,37 @@ impl DownloadManager {
         &self.config
     }
 
+    pub fn set_host_rule(&self, rule: &HostRule) -> Result<()> {
+        self.db.upsert_host_rule(rule)
+    }
+
+    pub fn get_host_rule(&self, host: &str) -> Result<Option<HostRule>> {
+        self.db.get_host_rule(host)
+    }
+
+    pub fn list_host_rules(&self) -> Result<Vec<HostRule>> {
+        self.db.list_host_rules()
+    }
+
+    pub fn delete_host_rule(&self, host: &str) -> Result<()> {
+        self.db.delete_host_rule(host)
+    }
+
+    pub fn find_duplicate_url(&self, url: &str) -> Option<String> {
+        let target = normalize_url_for_dedup(url);
+        let map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
+        map.values()
+            .find(|s| normalize_url_for_dedup(&s.url) == target)
+            .map(|s| s.id.clone())
+    }
+
     pub fn add_download(&self, req: AddDownloadRequest) -> Result<DownloadRecord> {
         let parsed = Url::parse(&req.url)?;
+        if !req.allow_duplicate {
+            if let Some(existing_id) = self.find_duplicate_url(&req.url) {
+                return Err(CoreError::DuplicateUrl { existing_id });
+            }
+        }
         let host = parsed.host_str().unwrap_or("unknown").to_lowercase();
         let queue_id = req
             .queue_id
@@ -163,6 +227,7 @@ impl DownloadManager {
             return Err(CoreError::QueueNotFound(queue_id));
         }
 
+        let host_rule = self.db.get_host_rule(&host).ok().flatten();
         let raw_filename = req
             .filename
             .filter(|s| !s.trim().is_empty())
@@ -188,6 +253,7 @@ impl DownloadManager {
             last_modified: None,
             max_connections: req
                 .max_connections
+                .or_else(|| host_rule.as_ref().and_then(|r| r.max_connections_per_file))
                 .unwrap_or(self.config.default_max_connections)
                 .max(1),
             speed_limit_bps: None,
@@ -197,6 +263,24 @@ impl DownloadManager {
                 .filter(|s| !s.is_empty()),
             actual_sha256: None,
             verification_status: VerificationStatus::None,
+            referer: req
+                .referer
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| host_rule.as_ref().and_then(|r| r.referer.clone())),
+            cookie: req
+                .cookie
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| host_rule.as_ref().and_then(|r| r.cookie.clone())),
+            user_agent: req
+                .user_agent
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| host_rule.as_ref().and_then(|r| r.user_agent.clone())),
+            mirror_urls: req
+                .mirror_urls
+                .into_iter()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .collect(),
             error_message: None,
             created_at: now,
             updated_at: now,
@@ -723,6 +807,10 @@ fn record_to_snapshot(db: &Database, r: DownloadRecord) -> DownloadSnapshot {
         expected_sha256: r.expected_sha256,
         actual_sha256: r.actual_sha256,
         verification_status: r.verification_status,
+        referer: r.referer,
+        cookie: r.cookie,
+        user_agent: r.user_agent,
+        mirror_urls: r.mirror_urls,
         error_message: r.error_message,
         created_at: r.created_at,
         segments,

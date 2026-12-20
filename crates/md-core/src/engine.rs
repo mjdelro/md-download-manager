@@ -5,18 +5,18 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use reqwest::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE,
-    LAST_MODIFIED, RANGE, RETRY_AFTER,
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, COOKIE, ETAG, IF_RANGE,
+    LAST_MODIFIED, RANGE, REFERER, RETRY_AFTER, USER_AGENT,
 };
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, RequestBuilder, StatusCode};
 use tokio::sync::{watch, mpsc};
 use tracing::{debug, warn};
 use url::Url;
 
 use crate::error::{CoreError, Result};
 use crate::models::{
-    DownloadRecord, DownloadSnapshot, DownloadStatus, EngineConfig, SegmentRecord, SegmentSnapshot,
-    SegmentState,
+    DownloadRecord, DownloadSnapshot, DownloadStatus, EngineConfig, RequestHeaders, SegmentRecord,
+    SegmentSnapshot, SegmentState,
 };
 use crate::speed::SpeedLimiter;
 
@@ -128,6 +128,7 @@ struct SharedState {
     fatal_error: Mutex<Option<CoreError>>,
     effective_host_cap: AtomicU64,
     limiter: SpeedLimiter,
+    req_headers: RequestHeaders,
     file: Arc<File>,
     #[cfg(not(unix))]
     file_lock: Mutex<()>,
@@ -248,9 +249,77 @@ pub struct EngineOutput {
     pub rate_limited_count: u32,
 }
 
+fn apply_request_headers(mut req: RequestBuilder, headers: &RequestHeaders) -> RequestBuilder {
+    if let Some(ref r) = headers.referer {
+        if !r.trim().is_empty() {
+            req = req.header(REFERER, r.trim());
+        }
+    }
+    if let Some(ref c) = headers.cookie {
+        if !c.trim().is_empty() {
+            req = req.header(COOKIE, c.trim());
+        }
+    }
+    if let Some(ref ua) = headers.user_agent {
+        if !ua.trim().is_empty() {
+            req = req.header(USER_AGENT, ua.trim());
+        }
+    }
+    req
+}
+
 pub async fn probe_url(client: &Client, url: &str) -> Result<ProbeResult> {
+    probe_url_with_headers(client, url, &RequestHeaders::default()).await
+}
+
+async fn verify_overlap_window(
+    client: &Client,
+    url: &str,
+    req_headers: &RequestHeaders,
+    file: &File,
+    start: u64,
+    end: u64,
+) -> Result<bool> {
+    let len = (end.saturating_sub(start)) as usize;
+    if len == 0 {
+        return Ok(true);
+    }
+    let mut disk_buf = vec![0u8; len];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(&mut disk_buf, start)?;
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = file.try_clone()?;
+        f.seek(SeekFrom::Start(start))?;
+        f.read_exact(&mut disk_buf)?;
+    }
+
+    let req = apply_request_headers(
+        client.get(url).header(RANGE, format!("bytes={start}-{}", end - 1)),
+        req_headers,
+    );
+    let resp = req.send().await?;
+    if resp.status() != StatusCode::PARTIAL_CONTENT {
+        return Ok(true);
+    }
+    let remote = resp.bytes().await?;
+    if remote.len() != disk_buf.len() {
+        return Ok(false);
+    }
+    Ok(remote.as_ref() == disk_buf.as_slice())
+}
+
+pub async fn probe_url_with_headers(
+    client: &Client,
+    url: &str,
+    req_headers: &RequestHeaders,
+) -> Result<ProbeResult> {
     // Try HEAD first.
-    let head_resp = client.head(url).send().await;
+    let head_resp = apply_request_headers(client.head(url), req_headers).send().await;
     if let Ok(resp) = head_resp {
         if resp.status().is_success() {
             let final_url = resp.url().to_string();
@@ -282,9 +351,7 @@ pub async fn probe_url(client: &Client, url: &str) -> Result<ProbeResult> {
     }
 
     // Fallback: GET with Range: bytes=0-0 (handles servers/presigned URLs that reject HEAD).
-    let resp = client
-        .get(url)
-        .header(RANGE, "bytes=0-0")
+    let resp = apply_request_headers(client.get(url).header(RANGE, "bytes=0-0"), req_headers)
         .send()
         .await?;
 
@@ -469,13 +536,45 @@ where
     F: Fn(DownloadSnapshot) + Send + Sync + 'static,
     C: Fn(u64, Vec<SegmentRecord>) + Send + Sync + 'static,
 {
+    let req_headers = RequestHeaders {
+        referer: record.referer.clone(),
+        cookie: record.cookie.clone(),
+        user_agent: record.user_agent.clone(),
+    };
+
     // Probe if we haven't probed yet (or total_bytes unknown).
     if record.total_bytes.is_none() || existing_segments.is_empty() {
         record.status = DownloadStatus::Probing;
         emit_snapshot(&on_snapshot, &record, 0, 0, Vec::new());
 
-        match probe_url(&client, &record.url).await {
-            Ok(probe) => {
+        let mut candidates = vec![record.url.clone()];
+        for m in &record.mirror_urls {
+            if !m.trim().is_empty() && !candidates.contains(m) {
+                candidates.push(m.clone());
+            }
+        }
+
+        let mut last_err: Option<CoreError> = None;
+        let mut probed: Option<(String, ProbeResult)> = None;
+        for cand_url in candidates {
+            match probe_url_with_headers(&client, &cand_url, &req_headers).await {
+                Ok(probe) => {
+                    probed = Some((cand_url, probe));
+                    break;
+                }
+                Err(err) => {
+                    warn!("probe failed for {cand_url}: {err}");
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        match probed {
+            Some((working_url, probe)) => {
+                if working_url != record.url {
+                    debug!("switched download {} to mirror {}", record.id, working_url);
+                    record.url = working_url;
+                }
                 record.total_bytes = probe.total_bytes;
                 record.supports_range = probe.supports_range;
                 record.etag = probe.etag;
@@ -497,11 +596,27 @@ where
                     }
                 }
             }
-            Err(err) => {
+            None => {
+                let err = last_err.unwrap_or_else(|| CoreError::InvalidConfig("no valid url".to_string()));
                 record.status = DownloadStatus::Failed;
                 record.error_message = Some(err.to_string());
                 return Err((err, record, existing_segments));
             }
+        }
+    }
+
+    // Pre-flight disk space check when total length is known.
+    if let Some(total) = record.total_bytes {
+        let already: u64 = existing_segments
+            .iter()
+            .map(|s| s.cursor_byte.saturating_sub(s.start_byte))
+            .sum();
+        let remaining = total.saturating_sub(already);
+        if let Err((required, available)) = crate::disk::check_disk_space(&record.save_dir, remaining) {
+            let err = CoreError::InsufficientDiskSpace { required, available };
+            record.status = DownloadStatus::Failed;
+            record.error_message = Some(err.to_string());
+            return Err((err, record, existing_segments));
         }
     }
 
@@ -532,6 +647,33 @@ where
             record.status = DownloadStatus::Failed;
             record.error_message = Some(err.to_string());
             return Err((CoreError::Io(err), record, existing_segments));
+        }
+    }
+
+    // Resume integrity fallback: when no ETag/Last-Modified validator is present,
+    // verify an overlapping 4 KiB window on disk against the server before appending.
+    if config.verify_resume_overlap
+        && !existing_segments.is_empty()
+        && record.supports_range
+        && record.etag.is_none()
+        && record.last_modified.is_none()
+    {
+        if let Some(seg) = existing_segments
+            .iter()
+            .find(|s| s.cursor_byte.saturating_sub(s.start_byte) >= 4096)
+        {
+            let check_end = seg.cursor_byte;
+            let check_start = check_end - 4096;
+            if let Ok(matched) =
+                verify_overlap_window(&client, &record.url, &req_headers, &file, check_start, check_end).await
+            {
+                if !matched {
+                    let err = CoreError::RemoteChanged;
+                    record.status = DownloadStatus::Failed;
+                    record.error_message = Some(err.to_string());
+                    return Err((err, record, existing_segments));
+                }
+            }
         }
     }
 
@@ -567,6 +709,7 @@ where
         fatal_error: Mutex::new(None),
         effective_host_cap: AtomicU64::new(effective_cap as u64),
         limiter,
+        req_headers,
         file: Arc::new(file),
         #[cfg(not(unix))]
         file_lock: Mutex::new(()),
@@ -1009,6 +1152,10 @@ fn emit_snapshot<F: Fn(DownloadSnapshot)>(
         expected_sha256: record.expected_sha256.clone(),
         actual_sha256: record.actual_sha256.clone(),
         verification_status: record.verification_status,
+        referer: record.referer.clone(),
+        cookie: record.cookie.clone(),
+        user_agent: record.user_agent.clone(),
+        mirror_urls: record.mirror_urls.clone(),
         error_message: record.error_message.clone(),
         created_at: record.created_at,
         segments,
@@ -1098,7 +1245,7 @@ async fn download_segment(
             return Ok(());
         }
 
-        let mut req = client.get(url);
+        let mut req = apply_request_headers(client.get(url), &shared.req_headers);
         let sent_range = if supports_range && end != u64::MAX {
             req = req.header(RANGE, format!("bytes={start}-{}", end - 1));
             if let Some(v) = validator {

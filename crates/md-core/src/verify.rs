@@ -2,10 +2,20 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
+use md5::Md5;
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
 use crate::error::Result;
 use crate::models::{SegmentRecord, SegmentState};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChecksumKind {
+    Sha256,
+    Sha1,
+    Md5,
+    Crc32,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerificationReport {
@@ -30,6 +40,40 @@ pub fn normalize_sha256(raw: &str) -> String {
         .or_else(|| trimmed.strip_prefix("SHA256:"))
         .unwrap_or(trimmed);
     without_prefix.trim().to_ascii_lowercase()
+}
+
+/// Parse an expected checksum string with optional algorithm prefix (`sha256:`, `sha1:`, `md5:`, `crc32:`).
+/// Infers algorithm from hex length when no prefix is given (64=SHA-256, 40=SHA-1, 32=MD5, 8=CRC32).
+pub fn parse_checksum(raw: &str) -> Option<(ChecksumKind, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("sha256:") {
+        return Some((ChecksumKind::Sha256, rest.trim().to_string()));
+    }
+    if let Some(rest) = lower.strip_prefix("sha1:") {
+        return Some((ChecksumKind::Sha1, rest.trim().to_string()));
+    }
+    if let Some(rest) = lower.strip_prefix("md5:") {
+        return Some((ChecksumKind::Md5, rest.trim().to_string()));
+    }
+    if let Some(rest) = lower.strip_prefix("crc32:") {
+        return Some((ChecksumKind::Crc32, rest.trim().to_string()));
+    }
+
+    let hex_only = lower.chars().all(|c| c.is_ascii_hexdigit());
+    if !hex_only {
+        return None;
+    }
+    match lower.len() {
+        64 => Some((ChecksumKind::Sha256, lower)),
+        40 => Some((ChecksumKind::Sha1, lower)),
+        32 => Some((ChecksumKind::Md5, lower)),
+        8 => Some((ChecksumKind::Crc32, lower)),
+        _ => Some((ChecksumKind::Sha256, lower)),
+    }
 }
 
 /// Verify segment contiguity (no gaps, no incomplete cursors, covers `[0, expected_total)`).
@@ -73,6 +117,29 @@ pub fn check_segments_contiguous(segments: &[SegmentRecord], expected_total: Opt
     true
 }
 
+fn to_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc
+}
+
 /// Stream a file in 1 MiB chunks and compute its lowercase hex SHA-256 digest.
 pub fn compute_file_sha256(path: &Path) -> Result<(u64, String)> {
     let file = File::open(path)?;
@@ -89,20 +156,55 @@ pub fn compute_file_sha256(path: &Path) -> Result<(u64, String)> {
         hasher.update(&buf[..n]);
     }
 
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{byte:02x}");
+    Ok((size, to_hex(&hasher.finalize())))
+}
+
+/// Stream a file once and compute SHA-256 plus optionally SHA-1, MD5, or CRC32.
+pub fn compute_file_hashes(path: &Path, extra: Option<ChecksumKind>) -> Result<(u64, String, Option<String>)> {
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut reader = BufReader::with_capacity(1024 * 1024, file);
+    let mut sha256 = Sha256::new();
+    let mut sha1 = (extra == Some(ChecksumKind::Sha1)).then(Sha1::new);
+    let mut md5 = (extra == Some(ChecksumKind::Md5)).then(Md5::new);
+    let mut crc: u32 = 0xFFFF_FFFF;
+    let do_crc = extra == Some(ChecksumKind::Crc32);
+    let mut buf = vec![0u8; 1024 * 1024];
+
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let slice = &buf[..n];
+        sha256.update(slice);
+        if let Some(ref mut h) = sha1 {
+            h.update(slice);
+        }
+        if let Some(ref mut h) = md5 {
+            h.update(slice);
+        }
+        if do_crc {
+            crc = crc32_update(crc, slice);
+        }
     }
 
-    Ok((size, hex))
+    let sha256_hex = to_hex(&sha256.finalize());
+    let extra_hex = match extra {
+        Some(ChecksumKind::Sha256) => Some(sha256_hex.clone()),
+        Some(ChecksumKind::Sha1) => sha1.map(|h| to_hex(&h.finalize())),
+        Some(ChecksumKind::Md5) => md5.map(|h| to_hex(&h.finalize())),
+        Some(ChecksumKind::Crc32) => Some(format!("{:08x}", !crc)),
+        None => None,
+    };
+
+    Ok((size, sha256_hex, extra_hex))
 }
 
 pub fn verify_downloaded_file(
     path: &Path,
     expected_total: Option<u64>,
-    expected_sha256: Option<&str>,
+    expected_checksum: Option<&str>,
     segments: &[SegmentRecord],
 ) -> Result<VerificationReport> {
     let file_size = std::fs::metadata(path)?.len();
@@ -120,11 +222,13 @@ pub fn verify_downloaded_file(
         });
     }
 
-    let (_, sha256) = compute_file_sha256(path)?;
-    let checksum_ok = expected_sha256
-        .map(normalize_sha256)
-        .filter(|s| !s.is_empty())
-        .map(|expected| sha256 == expected);
+    let parsed = expected_checksum.and_then(parse_checksum);
+    let extra_kind = parsed.as_ref().map(|(k, _)| *k);
+    let (_, sha256, extra_hex) = compute_file_hashes(path, extra_kind)?;
+    let checksum_ok = match (parsed, extra_hex) {
+        (Some((_, expected)), Some(actual)) => Some(actual == expected),
+        _ => None,
+    };
 
     Ok(VerificationReport {
         file_size,
