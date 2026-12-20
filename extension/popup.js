@@ -49,6 +49,14 @@ async function fetchJson(path) {
   return resp.json();
 }
 
+function setEmptyMessage(container, text) {
+  container.replaceChildren();
+  const div = document.createElement("div");
+  div.className = "empty";
+  div.textContent = text;
+  container.appendChild(div);
+}
+
 async function refreshSniffed() {
   try {
     const tabs = await api.tabs.query({ active: true, currentWindow: true });
@@ -61,7 +69,7 @@ async function refreshSniffed() {
       return;
     }
     sniffedSectionEl.style.display = "block";
-    sniffedListEl.innerHTML = "";
+    sniffedListEl.replaceChildren();
     for (const item of items.slice(0, 8)) {
       const card = document.createElement("div");
       card.className = "dl-item";
@@ -121,7 +129,7 @@ async function refresh() {
   } catch {
     statusEl.textContent = "Desktop app offline (127.0.0.1:15151)";
     statusEl.className = "status offline";
-    downloadsListEl.innerHTML = `<div class="empty">Launch MD Download Manager to connect.</div>`;
+    setEmptyMessage(downloadsListEl, "Launch MD Download Manager to connect.");
     return;
   }
 
@@ -129,17 +137,17 @@ async function refresh() {
     const downloads = await fetchJson("/downloads");
     renderDownloads(downloads.slice(0, 6));
   } catch {
-    downloadsListEl.innerHTML = `<div class="empty">Failed to fetch downloads.</div>`;
+    setEmptyMessage(downloadsListEl, "Failed to fetch downloads.");
   }
 }
 
 function renderDownloads(items) {
   if (!items.length) {
-    downloadsListEl.innerHTML = `<div class="empty">No downloads yet.</div>`;
+    setEmptyMessage(downloadsListEl, "No downloads yet.");
     return;
   }
 
-  downloadsListEl.innerHTML = "";
+  downloadsListEl.replaceChildren();
   for (const d of items) {
     const total = d.total_bytes || 0;
     const pct = total > 0 ? Math.min(100, (d.downloaded_bytes / total) * 100) : (d.status === "completed" ? 100 : 0);
