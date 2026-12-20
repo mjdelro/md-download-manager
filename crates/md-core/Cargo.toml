@@ -16,9 +16,12 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 tracing = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
-sha2 = { version = "0.10", features = ["asm"] }
+sha2 = "0.10"
 axum = "0.8"
 tower-http = { version = "0.6", features = ["cors"] }
+
+[target.'cfg(unix)'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "fs"] }
