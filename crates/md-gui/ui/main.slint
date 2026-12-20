@@ -237,6 +237,8 @@ export component MainWindow inherits Window {
     in property <string> copy-feedback: "";
     in property <string> total-speed-text: "0 B/s";
     in-out property <int> speed-limit-index: 0;
+    in-out property <bool> open-on-boot: false;
+    in-out property <bool> show-add-menu: false;
     in property <int> active-count: 0;
 
     // Status counts
@@ -307,12 +309,17 @@ export component MainWindow inherits Window {
     callback submit-batch();
     callback copy-sha256();
     callback speed-limit-changed(int);
+    callback autostart-toggled(bool);
     callback pick-folder();
     callback submit-download();
 
     FocusScope {
         key-pressed(event) => {
             if event.text == Key.Escape {
+                if root.show-add-menu {
+                    root.show-add-menu = false;
+                    return accept;
+                }
                 if root.show-context-menu {
                     root.show-context-menu = false;
                     return accept;
@@ -425,51 +432,63 @@ export component MainWindow inherits Window {
                         }
 
                         Rectangle {
-                            width: 68px;
+                            width: 126px;
                             height: 30px;
                             y: (parent.height - self.height) / 2;
                             border-radius: 6px;
-                            border-width: 1px;
-                            border-color: batch-touch.has-hover ? Palette.accent : Palette.border;
-                            background: batch-touch.has-hover ? #252b37 : Palette.surface-raised;
+                            clip: true;
+                            background: Palette.accent;
 
-                            Text {
-                                text: "Batch";
-                                color: Palette.text;
-                                font-size: 11px;
-                                font-weight: 500;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
+                            HorizontalLayout {
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    background: add-touch.has-hover ? Palette.accent-hover : Palette.accent;
 
-                            batch-touch := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => {
-                                    root.batch-error = "";
-                                    root.show-batch-dialog = true;
+                                    Text {
+                                        text: "+  Add URL";
+                                        color: #ffffff;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+
+                                    add-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.show-add-menu = false;
+                                            root.open-add-dialog();
+                                        }
+                                    }
                                 }
-                            }
-                        }
 
-                        Rectangle {
-                            width: 118px;
-                            height: 30px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 6px;
-                            background: add-touch.has-hover ? Palette.accent-hover : Palette.accent;
+                                Rectangle {
+                                    width: 1px;
+                                    background: #ffffff33;
+                                }
 
-                            Text {
-                                text: "+  Add URL";
-                                color: #ffffff;
-                                font-size: 12px;
-                                font-weight: 600;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
+                                Rectangle {
+                                    width: 26px;
+                                    background: add-menu-touch.has-hover ? Palette.accent-hover : Palette.accent;
 
-                            add-touch := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.open-add-dialog(); }
+                                    Path {
+                                        width: 8px;
+                                        height: 5px;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        commands: "M 0 0 L 4 4.5 L 8 0";
+                                        stroke: #ffffff;
+                                        stroke-width: 1.6px;
+                                    }
+
+                                    add-menu-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.show-context-menu = false;
+                                            root.show-add-menu = !root.show-add-menu;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -592,7 +611,12 @@ export component MainWindow inherits Window {
 
                         VerticalLayout {
                             padding-top: 8px;
-                            spacing: 6px;
+                            spacing: 8px;
+                            CheckBox {
+                                text: "Open on boot";
+                                checked <=> root.open-on-boot;
+                                toggled => { root.autostart-toggled(self.checked); }
+                            }
                             Text {
                                 text: "SPEED LIMIT";
                                 color: Palette.text-muted;
@@ -1072,6 +1096,39 @@ export component MainWindow inherits Window {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Add URL dropdown menu overlay
+        if root.show-add-menu: Rectangle {
+            background: transparent;
+            TouchArea {
+                clicked => { root.show-add-menu = false; }
+            }
+
+            Rectangle {
+                x: root.width - 196px;
+                y: 48px;
+                width: 180px;
+                height: 40px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Palette.border;
+                background: #1c2029;
+                drop-shadow-blur: 16px;
+                drop-shadow-color: #000000aa;
+
+                VerticalLayout {
+                    padding: 5px;
+                    ContextMenuItem {
+                        label: "Add Batch Download";
+                        clicked => {
+                            root.show-add-menu = false;
+                            root.batch-error = "";
+                            root.show-batch-dialog = true;
                         }
                     }
                 }

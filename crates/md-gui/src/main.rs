@@ -110,6 +110,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let ui = MainWindow::new()?;
     ui.set_input_save_dir(SharedString::from(default_save_dir.to_string_lossy().as_ref()));
+    ui.set_open_on_boot(platform::is_autostart_enabled());
 
     let models = Rc::new(std::cell::RefCell::new(UiModels::new()));
     models.borrow().bind(&ui);
@@ -290,6 +291,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_speed_limit_changed(move |idx| {
             let limit = SPEED_PRESETS.get(idx as usize).copied().flatten();
             mgr_clone.set_speed_limit_bps(limit);
+        });
+    }
+
+    // Open on boot (XDG autostart on Linux, LaunchAgent on macOS, Run key on Windows)
+    {
+        ui.on_autostart_toggled(move |enabled| {
+            platform::set_autostart_enabled(enabled);
         });
     }
 

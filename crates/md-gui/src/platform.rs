@@ -140,3 +140,124 @@ pub fn send_notification(summary: &str, body: &str) {
         }
     });
 }
+
+/// Check whether autostart-on-login is currently enabled.
+pub fn is_autostart_enabled() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(cfg) = dirs::config_dir() {
+            return cfg
+                .join("autostart")
+                .join("md-download-manager.desktop")
+                .exists();
+        }
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            return home
+                .join("Library/LaunchAgents/com.mddownloadmanager.app.plist")
+                .exists();
+        }
+        false
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "MDDownloadManager",
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+}
+
+/// Enable or disable autostart-on-login for the current user.
+pub fn set_autostart_enabled(enabled: bool) {
+    let exe = std::env::current_exe().ok();
+
+    #[cfg(target_os = "linux")]
+    {
+        let Some(cfg) = dirs::config_dir() else {
+            return;
+        };
+        let path = cfg.join("autostart").join("md-download-manager.desktop");
+        if enabled {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let exec_path = exe
+                .as_deref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| "md-download-manager".to_string());
+            let content = format!(
+                "[Desktop Entry]\nType=Application\nName=MD Download Manager\nComment=Fast native multi-connection download manager\nExec={exec_path}\nIcon=md-download-manager\nCategories=Network;FileTransfer;\nTerminal=false\nStartupWMClass=md-download-manager\nX-GNOME-Autostart-enabled=true\n"
+            );
+            if let Err(err) = std::fs::write(&path, content) {
+                warn!("failed to write autostart desktop entry: {err}");
+            }
+        } else if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let path = home.join("Library/LaunchAgents/com.mddownloadmanager.app.plist");
+        if enabled {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let exec_path = exe
+                .as_deref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let content = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>com.mddownloadmanager.app</string><key>ProgramArguments</key><array><string>{exec_path}</string></array><key>RunAtLoad</key><true/></dict></plist>\n"
+            );
+            let _ = std::fs::write(&path, content);
+        } else if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if enabled {
+            if let Some(p) = exe {
+                let val = format!("\"{}\"", p.display());
+                let _ = Command::new("reg")
+                    .args([
+                        "add",
+                        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                        "/v",
+                        "MDDownloadManager",
+                        "/t",
+                        "REG_SZ",
+                        "/d",
+                        &val,
+                        "/f",
+                    ])
+                    .status();
+            }
+        } else {
+            let _ = Command::new("reg")
+                .args([
+                    "delete",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "MDDownloadManager",
+                    "/f",
+                ])
+                .status();
+        }
+    }
+}
