@@ -141,6 +141,57 @@ pub fn send_notification(summary: &str, body: &str) {
     });
 }
 
+/// Detect whether the OS is currently using dark mode (defaults to true for Warm Coal).
+pub fn is_system_dark_mode() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+                if s.contains("prefer-light") {
+                    return false;
+                }
+                if s.contains("prefer-dark") {
+                    return true;
+                }
+            }
+        }
+        true
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("defaults")
+            .args(["read", "-g", "AppleInterfaceStyle"])
+            .output()
+            .map(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout)
+                        .to_ascii_lowercase()
+                        .contains("dark")
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                "/v",
+                "AppsUseLightTheme",
+            ])
+            .output()
+            .map(|o| {
+                let s = String::from_utf8_lossy(&o.stdout);
+                s.contains("0x0")
+            })
+            .unwrap_or(true)
+    }
+}
+
 /// Check whether autostart-on-login is currently enabled.
 pub fn is_autostart_enabled() -> bool {
     #[cfg(target_os = "linux")]

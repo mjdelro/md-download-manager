@@ -38,17 +38,31 @@ export struct DownloadItem {
 }
 
 global Palette {
-    out property <color> bg: #111318;
-    out property <color> surface: #181b22;
-    out property <color> surface-raised: #1f232c;
-    out property <color> border: #2b303c;
-    out property <color> text: #e6e9ef;
-    out property <color> text-muted: #8b93a6;
-    out property <color> accent: #4f8cff;
-    out property <color> accent-hover: #6aa0ff;
-    out property <color> success: #34c38f;
-    out property <color> warning: #e5a93c;
-    out property <color> danger: #e05d68;
+    in-out property <bool> dark: true;
+
+    // Warm Coal (dark) / Warm Paper (light) — matched with Intel One Mono
+    out property <color> bg: dark ? #1c1d20 : #f6f2e9;
+    out property <color> surface: dark ? #232529 : #ede7da;
+    out property <color> surface-raised: dark ? #2a2c30 : #e6dfd0;
+    out property <color> hover: dark ? #31343a : #dfd8c8;
+    out property <color> row-selected: dark ? #2c313a : #e2dccd;
+    out property <color> border: dark ? #3a3d45 : #d0c8b6;
+    out property <color> text: dark ? #dcdad5 : #232528;
+    out property <color> text-muted: dark ? #8a8d94 : #66635c;
+    out property <color> accent: dark ? #6c9ed4 : #265c99;
+    out property <color> accent-hover: dark ? #8cb6e3 : #1d4a7d;
+    out property <color> accent-text: dark ? #1c1d20 : #f6f2e9;
+    out property <color> accent-bg: dark ? #273242 : #dce6f2;
+    out property <color> success: dark ? #6bb38a : #266e49;
+    out property <color> success-bg: dark ? #6bb38a22 : #266e491c;
+    out property <color> warning: dark ? #d4b05c : #855e0a;
+    out property <color> warning-bg: dark ? #d4b05c22 : #855e0a1c;
+    out property <color> danger: dark ? #d46e6e : #a8383b;
+    out property <color> danger-bg: dark ? #d46e6e22 : #a8383b1c;
+    out property <color> badge-bg: dark ? #2f3239 : #ded7c7;
+    out property <color> badge-active: dark ? #3a3d45 : #d0c8b6;
+    out property <color> seg-track: dark ? #2e3036 : #ded7c7;
+    out property <color> dim: dark ? #5f636b : #7c786e;
 }
 
 component NavItem inherits Rectangle {
@@ -60,7 +74,7 @@ component NavItem inherits Rectangle {
 
     height: 30px;
     border-radius: 6px;
-    background: active ? Palette.surface-raised : (touch.has-hover ? #1c2028 : transparent);
+    background: active ? Palette.surface-raised : (touch.has-hover ? Palette.hover : transparent);
 
     HorizontalLayout {
         padding-left: 10px;
@@ -80,7 +94,7 @@ component NavItem inherits Rectangle {
             height: 18px;
             y: (parent.height - self.height) / 2;
             border-radius: 9px;
-            background: root.active ? #2a3140 : #222630;
+            background: root.active ? Palette.badge-active : Palette.badge-bg;
 
             Text {
                 text: root.count;
@@ -114,7 +128,7 @@ component IconActionButton inherits Rectangle {
     border-radius: 5px;
     border-width: 1px;
     border-color: touch.has-hover ? root.tint : Palette.border;
-    background: touch.has-hover ? #252b37 : Palette.surface-raised;
+    background: touch.has-hover ? Palette.hover : Palette.surface-raised;
 
     if root.kind == "pause": Path {
         width: 12px;
@@ -180,7 +194,7 @@ component SmallActionButton inherits Rectangle {
     border-radius: 5px;
     border-width: 1px;
     border-color: touch.has-hover ? Palette.accent : Palette.border;
-    background: touch.has-hover ? #252b37 : Palette.surface-raised;
+    background: touch.has-hover ? Palette.hover : Palette.surface-raised;
 
     HorizontalLayout {
         padding-left: 8px;
@@ -208,7 +222,7 @@ component ContextMenuItem inherits Rectangle {
 
     height: 30px;
     border-radius: 4px;
-    background: touch.has-hover ? #262d3b : transparent;
+    background: touch.has-hover ? Palette.hover : transparent;
 
     HorizontalLayout {
         padding-left: 12px;
@@ -228,7 +242,8 @@ component ContextMenuItem inherits Rectangle {
 }
 
 export component MainWindow inherits Window {
-    title: "MD Download Manager 0.2.0 BETA";
+    title: "MD Download Manager 0.2.1 BETA";
+    default-font-family: "Intel One Mono";
     icon: @image-url("../../../assets/logo-64.png");
     preferred-width: 1080px;
     preferred-height: 700px;
@@ -252,6 +267,7 @@ export component MainWindow inherits Window {
     in property <string> total-speed-text: "0 B/s";
     in-out property <int> speed-limit-index: 0;
     in-out property <bool> open-on-boot: false;
+    in-out property <bool> dark-mode <=> Palette.dark;
     in-out property <bool> show-app-menu: false;
     in-out property <bool> show-add-menu: false;
     in property <int> active-count: 0;
@@ -435,7 +451,7 @@ export component MainWindow inherits Window {
                         height: 38px;
                         y: (parent.height - self.height) / 2;
                         border-radius: 6px;
-                        background: (app-menu-touch.has-hover || root.show-app-menu) ? #232833 : transparent;
+                        background: (app-menu-touch.has-hover || root.show-app-menu) ? Palette.hover : transparent;
 
                         HorizontalLayout {
                             padding-left: 6px;
@@ -503,7 +519,7 @@ export component MainWindow inherits Window {
                             border-radius: 6px;
                             border-width: 1px;
                             border-color: dir-touch.has-hover ? Palette.accent : Palette.border;
-                            background: dir-touch.has-hover ? #252b37 : Palette.surface-raised;
+                            background: dir-touch.has-hover ? Palette.hover : Palette.surface-raised;
 
                             Text {
                                 text: "Open Folder";
@@ -535,7 +551,7 @@ export component MainWindow inherits Window {
 
                                     Text {
                                         text: "+  Add URL";
-                                        color: #ffffff;
+                                        color: Palette.accent-text;
                                         font-size: 12px;
                                         font-weight: 600;
                                         horizontal-alignment: center;
@@ -566,7 +582,7 @@ export component MainWindow inherits Window {
                                         x: (parent.width - self.width) / 2;
                                         y: (parent.height - self.height) / 2;
                                         commands: "M 0 0 L 4 4.5 L 8 0";
-                                        stroke: #ffffff;
+                                        stroke: Palette.accent-text;
                                         stroke-width: 1.6px;
                                     }
 
@@ -791,8 +807,8 @@ export component MainWindow inherits Window {
                                         y: (parent.height - self.height) / 2;
                                         border-radius: 4px;
                                         background: root.sort-by == col.key
-                                            ? #252b37
-                                            : (col-touch.has-hover ? #1d222c : transparent);
+                                            ? Palette.hover
+                                            : (col-touch.has-hover ? Palette.hover : transparent);
 
                                         HorizontalLayout {
                                             padding-left: 8px;
@@ -876,8 +892,8 @@ export component MainWindow inherits Window {
                                     width: parent.width;
                                     clip: true;
                                     background: root.selected-id == item.id
-                                        ? #1a2030
-                                        : (row-touch.has-hover ? #151820 : Palette.bg);
+                                        ? Palette.row-selected
+                                        : (row-touch.has-hover ? Palette.seg-track : Palette.bg);
 
                                     row-touch := TouchArea {
                                         clicked => {
@@ -912,7 +928,7 @@ export component MainWindow inherits Window {
                                             horizontal-stretch: 0;
                                             y: (parent.height - self.height) / 2;
                                             border-radius: 12px;
-                                            background: #17362b;
+                                            background: Palette.success-bg;
                                             border-width: 1px;
                                             border-color: Palette.success;
 
@@ -958,10 +974,10 @@ export component MainWindow inherits Window {
                                                         horizontal-stretch: 0;
                                                         y: (parent.height - self.height) / 2;
                                                         border-radius: 4px;
-                                                        background: item.status == "downloading" ? #182b47
-                                                            : item.status == "failed" ? #3b1c22
-                                                            : item.status == "paused" ? #332a17
-                                                            : #232732;
+                                                        background: item.status == "downloading" ? Palette.accent-bg
+                                                            : item.status == "failed" ? Palette.danger-bg
+                                                            : item.status == "paused" ? Palette.warning-bg
+                                                            : Palette.hover;
 
                                                         Text {
                                                             text: item.status-label;
@@ -1024,7 +1040,7 @@ export component MainWindow inherits Window {
                                                 min-width: 0px;
                                                 horizontal-stretch: 1;
                                                 border-radius: 3px;
-                                                background: #232834;
+                                                background: Palette.hover;
 
                                                 Rectangle {
                                                     x: 0;
@@ -1141,14 +1157,14 @@ export component MainWindow inherits Window {
                                 Rectangle {
                                     height: 14px;
                                     border-radius: 4px;
-                                    background: #232834;
+                                    background: Palette.hover;
                                     clip: true;
 
                                     for seg in root.selected-segments: Rectangle {
                                         x: parent.width * clamp(seg.start-frac, 0.0, 1.0);
                                         width: max(1px, parent.width * clamp(seg.width-frac, 0.0, 1.0) + 0.5px);
                                         height: parent.height;
-                                        background: #2c3342;
+                                        background: Palette.hover;
 
                                         Rectangle {
                                             x: 0;
@@ -1190,7 +1206,7 @@ export component MainWindow inherits Window {
                                                 height: 5px;
                                                 y: (parent.height - self.height) / 2;
                                                 border-radius: 2.5px;
-                                                background: #232834;
+                                                background: Palette.hover;
                                                 Rectangle {
                                                     x: 0;
                                                     height: parent.height;
@@ -1229,8 +1245,8 @@ export component MainWindow inherits Window {
             Rectangle {
                 x: 12px;
                 y: 48px;
-                width: 224px;
-                height: 152px;
+                width: 232px;
+                height: 196px;
                 border-radius: 8px;
                 border-width: 1px;
                 border-color: Palette.border;
@@ -1247,6 +1263,13 @@ export component MainWindow inherits Window {
                         clicked => {
                             root.show-app-menu = false;
                             root.open-ext-install-dialog();
+                        }
+                    }
+
+                    ContextMenuItem {
+                        label: root.dark-mode ? "Theme: Warm Coal (Dark)" : "Theme: Warm Paper (Light)";
+                        clicked => {
+                            root.dark-mode = !root.dark-mode;
                         }
                     }
 
@@ -1307,7 +1330,7 @@ export component MainWindow inherits Window {
                 border-radius: 8px;
                 border-width: 1px;
                 border-color: Palette.border;
-                background: #1c2029;
+                background: Palette.hover;
                 drop-shadow-blur: 16px;
                 drop-shadow-color: #000000aa;
 
@@ -1340,7 +1363,7 @@ export component MainWindow inherits Window {
                 border-radius: 8px;
                 border-width: 1px;
                 border-color: Palette.border;
-                background: #1c2029;
+                background: Palette.hover;
                 drop-shadow-blur: 16px;
                 drop-shadow-color: #000000aa;
 
@@ -1440,8 +1463,8 @@ export component MainWindow inherits Window {
                                         height: 26px;
                                         border-radius: 13px;
                                         border-width: 1px;
-                                        border-color: pill-touch.has-hover ? Palette.danger : #344157;
-                                        background: pill-touch.has-hover ? #3b1c22 : #20293a;
+                                        border-color: pill-touch.has-hover ? Palette.danger : Palette.border;
+                                        background: pill-touch.has-hover ? Palette.danger-bg : Palette.row-selected;
 
                                         HorizontalLayout {
                                             padding-left: 10px;
@@ -1478,7 +1501,7 @@ export component MainWindow inherits Window {
                                     if root.cat-ext-input == "": Text {
                                         x: 4px;
                                         text: "Type extension and press Space…";
-                                        color: #5c6578;
+                                        color: Palette.dim;
                                         font-size: 12px;
                                         vertical-alignment: center;
                                     }
@@ -1535,7 +1558,7 @@ export component MainWindow inherits Window {
                 border-radius: 8px;
                 border-width: 1px;
                 border-color: Palette.border;
-                background: #1c2029;
+                background: Palette.hover;
                 drop-shadow-blur: 16px;
                 drop-shadow-color: #000000aa;
 
@@ -1934,7 +1957,7 @@ export component MainWindow inherits Window {
                                 for browser[idx] in root.ext-browsers: Rectangle {
                                     height: 44px;
                                     border-radius: 6px;
-                                    background: browser-row-touch.has-hover ? #1d222c : Palette.surface-raised;
+                                    background: browser-row-touch.has-hover ? Palette.hover : Palette.surface-raised;
 
                                     browser-row-touch := TouchArea {
                                         mouse-cursor: pointer;
@@ -1982,7 +2005,7 @@ export component MainWindow inherits Window {
                         border-radius: 6px;
                         border-width: 1px;
                         border-color: root.ext-install-ok ? Palette.success : Palette.warning;
-                        background: root.ext-install-ok ? #34c38f18 : #e5a93c18;
+                        background: root.ext-install-ok ? Palette.success-bg : Palette.warning-bg;
 
                         VerticalLayout {
                             padding: 8px;

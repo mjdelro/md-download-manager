@@ -112,6 +112,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ui = MainWindow::new()?;
     ui.set_input_save_dir(SharedString::from(default_save_dir.to_string_lossy().as_ref()));
     ui.set_open_on_boot(platform::is_autostart_enabled());
+    ui.set_dark_mode(platform::is_system_dark_mode());
 
     let models = Rc::new(std::cell::RefCell::new(UiModels::new()));
     models.borrow().bind(&ui);
