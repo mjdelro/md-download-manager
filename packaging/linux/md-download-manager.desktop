@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=MD Download Manager
+Comment=Fast native multi-connection download manager
+Exec=md-gui
+Icon=md-download-manager
+Categories=Network;FileTransfer;
+Terminal=false
+StartupWMClass=md-download-manager

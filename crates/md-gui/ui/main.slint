@@ -1,0 +1,1437 @@
+import { Button, CheckBox, ComboBox, LineEdit, ListView, ScrollView, SpinBox, TextEdit } from "std-widgets.slint";
+
+export struct SegmentItem {
+    id: int,
+    label: string,
+    range-text: string,
+    speed-text: string,
+    progress: float,
+    start-frac: float,
+    width-frac: float,
+    state: string,
+}
+
+export struct DownloadItem {
+    id: string,
+    filename: string,
+    url: string,
+    category: string,
+    status: string,
+    status-label: string,
+    size-text: string,
+    speed-text: string,
+    eta-text: string,
+    connections: int,
+    progress: float,
+    error-message: string,
+    can-pause: bool,
+    can-resume: bool,
+    can-verify: bool,
+}
+
+global Palette {
+    out property <color> bg: #111318;
+    out property <color> surface: #181b22;
+    out property <color> surface-raised: #1f232c;
+    out property <color> border: #2b303c;
+    out property <color> text: #e6e9ef;
+    out property <color> text-muted: #8b93a6;
+    out property <color> accent: #4f8cff;
+    out property <color> accent-hover: #6aa0ff;
+    out property <color> success: #34c38f;
+    out property <color> warning: #e5a93c;
+    out property <color> danger: #e05d68;
+}
+
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <int> count;
+    in property <bool> active;
+    callback clicked;
+
+    height: 30px;
+    border-radius: 6px;
+    background: active ? Palette.surface-raised : (touch.has-hover ? #1c2028 : transparent);
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        alignment: space-between;
+
+        Text {
+            text: root.label;
+            color: root.active ? Palette.text : Palette.text-muted;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 400;
+            vertical-alignment: center;
+        }
+
+        if root.count > 0: Rectangle {
+            width: 24px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 9px;
+            background: root.active ? #2a3140 : #222630;
+
+            Text {
+                text: root.count;
+                color: Palette.text-muted;
+                font-size: 10px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component IconActionButton inherits Rectangle {
+    in property <string> kind; // "pause" | "resume" | "verify" | "folder" | "remove"
+    in property <color> tint: Palette.text;
+    out property <bool> hovered: touch.has-hover;
+    callback clicked;
+
+    width: 28px;
+    height: 26px;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: touch.has-hover ? root.tint : Palette.border;
+    background: touch.has-hover ? #252b37 : Palette.surface-raised;
+
+    if root.kind == "pause": Path {
+        width: 12px;
+        height: 12px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        commands: "M 2 1 L 4.5 1 L 4.5 11 L 2 11 Z M 7.5 1 L 10 1 L 10 11 L 7.5 11 Z";
+        fill: root.tint;
+    }
+
+    if root.kind == "resume": Path {
+        width: 12px;
+        height: 12px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        commands: "M 2.5 1 L 10.5 6 L 2.5 11 Z";
+        fill: root.tint;
+    }
+
+    if root.kind == "verify": Path {
+        width: 14px;
+        height: 14px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        commands: "M 2.5 7.2 L 5.8 10.5 L 11.8 3.5";
+        stroke: root.tint;
+        stroke-width: 1.8px;
+    }
+
+    if root.kind == "folder": Path {
+        width: 14px;
+        height: 14px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        commands: "M 1.5 3.5 L 5.5 3.5 L 7 5 L 12.5 5 L 12.5 11 L 1.5 11 Z";
+        stroke: root.tint;
+        stroke-width: 1.5px;
+    }
+
+    if root.kind == "remove": Path {
+        width: 12px;
+        height: 12px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        commands: "M 2 2 L 10 10 M 10 2 L 2 10";
+        stroke: root.tint;
+        stroke-width: 1.8px;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SmallActionButton inherits Rectangle {
+    in property <string> label;
+    in property <color> tint: Palette.text;
+    callback clicked;
+
+    height: 24px;
+    min-width: 60px;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: touch.has-hover ? Palette.accent : Palette.border;
+    background: touch.has-hover ? #252b37 : Palette.surface-raised;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.label;
+            color: root.tint;
+            font-size: 11px;
+            font-weight: 500;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component ContextMenuItem inherits Rectangle {
+    in property <string> label;
+    in property <color> tint: Palette.text;
+    callback clicked;
+
+    height: 30px;
+    border-radius: 4px;
+    background: touch.has-hover ? #262d3b : transparent;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        Text {
+            text: root.label;
+            color: root.tint;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "MD Download Manager";
+    icon: @image-url("../../../assets/logo-64.png");
+    preferred-width: 1080px;
+    preferred-height: 700px;
+    min-width: 640px;
+    min-height: 460px;
+    background: Palette.bg;
+
+    in property <[DownloadItem]> downloads;
+    in property <[SegmentItem]> selected-segments;
+    in-out property <string> active-filter: "all";
+    in-out property <string> search-query: "";
+    in-out property <string> sort-by: "date"; // "name" | "type" | "date"
+    in-out property <bool> sort-asc: false;
+    in-out property <string> selected-id: "";
+    in property <string> selected-filename: "";
+    in property <string> selected-error: "";
+    in property <string> selected-verify-label: "";
+    in property <string> selected-verify-status: "none";
+    in property <string> selected-sha256: "";
+    in property <string> copy-feedback: "";
+    in property <string> total-speed-text: "0 B/s";
+    in-out property <int> speed-limit-index: 0;
+    in property <int> active-count: 0;
+
+    // Status counts
+    in property <int> count-all: 0;
+    in property <int> count-downloading: 0;
+    in property <int> count-completed: 0;
+    in property <int> count-paused: 0;
+    in property <int> count-failed: 0;
+
+    // Category counts
+    in property <int> cat-compressed: 0;
+    in property <int> cat-documents: 0;
+    in property <int> cat-music: 0;
+    in property <int> cat-programs: 0;
+    in property <int> cat-video: 0;
+    in property <int> cat-general: 0;
+
+    // Add Download dialog state
+    in-out property <bool> show-add-dialog: false;
+    in-out property <string> input-url: "";
+    in-out property <string> input-save-dir: "";
+    in-out property <string> input-filename: "";
+    in-out property <string> input-sha256: "";
+    in-out property <int> input-max-connections: 8;
+    in-out property <bool> input-start-now: true;
+    in-out property <string> dialog-error: "";
+
+    // Batch Import dialog state
+    in-out property <bool> show-batch-dialog: false;
+    in-out property <string> batch-urls: "";
+    in-out property <string> batch-error: "";
+
+    // Refresh URL dialog state
+    in-out property <bool> show-refresh-dialog: false;
+    in-out property <string> refresh-id: "";
+    in-out property <string> refresh-url-input: "";
+    in-out property <string> refresh-error: "";
+
+    // Overwrite / Rename confirmation dialog state
+    in-out property <bool> show-redownload-dialog: false;
+    in-out property <string> redownload-id: "";
+    in-out property <string> redownload-filename: "";
+
+    // Right-click context menu state
+    in-out property <bool> show-context-menu: false;
+    in-out property <length> context-x: 0px;
+    in-out property <length> context-y: 0px;
+    in-out property <string> context-id: "";
+
+    callback filter-changed(string);
+    callback search-changed(string);
+    callback sort-changed(string);
+    callback select-download(string);
+    callback pause-download(string);
+    callback resume-download(string);
+    callback verify-download(string);
+    callback open-file(string);
+    callback show-in-folder(string);
+    callback open-download-dir();
+    callback remove-download(string);
+    callback redownload(string);
+    callback confirm-redownload(string, bool); // (id, overwrite)
+    callback clear-completed();
+    callback open-add-dialog();
+    callback open-refresh-dialog(string);
+    callback submit-refresh-url();
+    callback submit-batch();
+    callback copy-sha256();
+    callback speed-limit-changed(int);
+    callback pick-folder();
+    callback submit-download();
+
+    FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if root.show-context-menu {
+                    root.show-context-menu = false;
+                    return accept;
+                }
+                if root.show-add-dialog {
+                    root.show-add-dialog = false;
+                    return accept;
+                }
+                if root.show-batch-dialog {
+                    root.show-batch-dialog = false;
+                    return accept;
+                }
+                if root.show-refresh-dialog {
+                    root.show-refresh-dialog = false;
+                    return accept;
+                }
+                if root.show-redownload-dialog {
+                    root.show-redownload-dialog = false;
+                    return accept;
+                }
+            }
+            if event.modifiers.control && (event.text == "n" || event.text == "N") {
+                root.open-add-dialog();
+                return accept;
+            }
+            if !root.show-add-dialog && !root.show-batch-dialog && !root.show-refresh-dialog && root.selected-id != "" {
+                if event.text == Key.Delete {
+                    root.remove-download(root.selected-id);
+                    return accept;
+                }
+                if event.text == " " {
+                    root.pause-download(root.selected-id);
+                    return accept;
+                }
+            }
+            reject
+        }
+
+        VerticalLayout {
+            // Top header bar
+            Rectangle {
+                height: 54px;
+                background: Palette.surface;
+
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 12px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+
+                        Rectangle {
+                            width: 32px;
+                            height: 32px;
+                            y: (parent.height - self.height) / 2;
+
+                            Image {
+                                width: 32px;
+                                height: 32px;
+                                source: @image-url("../../../assets/logo-64.png");
+                                image-fit: contain;
+                            }
+                        }
+
+                        Text {
+                            text: "MD Download Manager";
+                            color: Palette.text;
+                            font-size: 15px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+
+                        Text {
+                            text: root.active-count + " active  •  " + root.total-speed-text;
+                            color: Palette.text-muted;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            width: 92px;
+                            height: 30px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: dir-touch.has-hover ? Palette.accent : Palette.border;
+                            background: dir-touch.has-hover ? #252b37 : Palette.surface-raised;
+
+                            Text {
+                                text: "Open Folder";
+                                color: Palette.text;
+                                font-size: 11px;
+                                font-weight: 500;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            dir-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.open-download-dir(); }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 68px;
+                            height: 30px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: batch-touch.has-hover ? Palette.accent : Palette.border;
+                            background: batch-touch.has-hover ? #252b37 : Palette.surface-raised;
+
+                            Text {
+                                text: "Batch";
+                                color: Palette.text;
+                                font-size: 11px;
+                                font-weight: 500;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            batch-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.batch-error = "";
+                                    root.show-batch-dialog = true;
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 118px;
+                            height: 30px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 6px;
+                            background: add-touch.has-hover ? Palette.accent-hover : Palette.accent;
+
+                            Text {
+                                text: "+  Add URL";
+                                color: #ffffff;
+                                font-size: 12px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            add-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.open-add-dialog(); }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    background: Palette.border;
+                }
+            }
+
+            // Body: Sidebar + Main area
+            HorizontalLayout {
+                vertical-stretch: 1;
+
+                // Left sidebar (Status filters + Auto-categories + Speed limit)
+                Rectangle {
+                    width: 204px;
+                    background: Palette.surface;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 3px;
+
+                        Text {
+                            text: "STATUS";
+                            color: Palette.text-muted;
+                            font-size: 10px;
+                            font-weight: 600;
+                            height: 20px;
+                            vertical-alignment: bottom;
+                        }
+
+                        NavItem {
+                            label: "All Downloads";
+                            count: root.count-all;
+                            active: root.active-filter == "all";
+                            clicked => { root.filter-changed("all"); }
+                        }
+                        NavItem {
+                            label: "Downloading";
+                            count: root.count-downloading;
+                            active: root.active-filter == "downloading";
+                            clicked => { root.filter-changed("downloading"); }
+                        }
+                        NavItem {
+                            label: "Completed";
+                            count: root.count-completed;
+                            active: root.active-filter == "completed";
+                            clicked => { root.filter-changed("completed"); }
+                        }
+                        NavItem {
+                            label: "Paused";
+                            count: root.count-paused;
+                            active: root.active-filter == "paused";
+                            clicked => { root.filter-changed("paused"); }
+                        }
+                        NavItem {
+                            label: "Failed";
+                            count: root.count-failed;
+                            active: root.active-filter == "failed";
+                            clicked => { root.filter-changed("failed"); }
+                        }
+
+                        Rectangle { height: 10px; }
+
+                        Text {
+                            text: "CATEGORIES";
+                            color: Palette.text-muted;
+                            font-size: 10px;
+                            font-weight: 600;
+                            height: 20px;
+                            vertical-alignment: bottom;
+                        }
+
+                        NavItem {
+                            label: "Compressed";
+                            count: root.cat-compressed;
+                            active: root.active-filter == "cat:compressed";
+                            clicked => { root.filter-changed("cat:compressed"); }
+                        }
+                        NavItem {
+                            label: "Documents";
+                            count: root.cat-documents;
+                            active: root.active-filter == "cat:documents";
+                            clicked => { root.filter-changed("cat:documents"); }
+                        }
+                        NavItem {
+                            label: "Music";
+                            count: root.cat-music;
+                            active: root.active-filter == "cat:music";
+                            clicked => { root.filter-changed("cat:music"); }
+                        }
+                        NavItem {
+                            label: "Programs";
+                            count: root.cat-programs;
+                            active: root.active-filter == "cat:programs";
+                            clicked => { root.filter-changed("cat:programs"); }
+                        }
+                        NavItem {
+                            label: "Video";
+                            count: root.cat-video;
+                            active: root.active-filter == "cat:video";
+                            clicked => { root.filter-changed("cat:video"); }
+                        }
+                        NavItem {
+                            label: "General";
+                            count: root.cat-general;
+                            active: root.active-filter == "cat:general";
+                            clicked => { root.filter-changed("cat:general"); }
+                        }
+
+                        Rectangle { vertical-stretch: 1; }
+
+                        Rectangle {
+                            height: 1px;
+                            background: Palette.border;
+                        }
+
+                        VerticalLayout {
+                            padding-top: 8px;
+                            spacing: 6px;
+                            Text {
+                                text: "SPEED LIMIT";
+                                color: Palette.text-muted;
+                                font-size: 10px;
+                                font-weight: 600;
+                            }
+                            ComboBox {
+                                height: 30px;
+                                model: ["Unlimited", "1 MB/s", "5 MB/s", "10 MB/s", "25 MB/s"];
+                                current-index <=> root.speed-limit-index;
+                                selected => { root.speed-limit-changed(self.current-index); }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        x: parent.width - 1px;
+                        width: 1px;
+                        background: Palette.border;
+                    }
+                }
+
+                // Right content area
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    clip: true;
+                    background: Palette.bg;
+
+                    VerticalLayout {
+                        width: parent.width;
+                        height: parent.height;
+
+                        // Toolbar: Sort columns + Search + Clear Completed
+                        Rectangle {
+                            height: 38px;
+                            background: Palette.surface;
+
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                spacing: 10px;
+                                alignment: space-between;
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    horizontal-stretch: 0;
+
+                                    for col in [
+                                        { key: "name", label: "Name" },
+                                        { key: "type", label: "Type" },
+                                        { key: "date", label: "Date Added" },
+                                    ]: Rectangle {
+                                        height: 24px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 4px;
+                                        background: root.sort-by == col.key
+                                            ? #252b37
+                                            : (col-touch.has-hover ? #1d222c : transparent);
+
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            Text {
+                                                text: col.label + (root.sort-by == col.key ? (root.sort-asc ? " ↑" : " ↓") : "");
+                                                color: root.sort-by == col.key ? Palette.text : Palette.text-muted;
+                                                font-size: 11px;
+                                                font-weight: root.sort-by == col.key ? 600 : 500;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        col-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.sort-changed(col.key); }
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    alignment: end;
+
+                                    LineEdit {
+                                        min-width: 120px;
+                                        max-width: 260px;
+                                        horizontal-stretch: 1;
+                                        height: 26px;
+                                        y: (parent.height - self.height) / 2;
+                                        placeholder-text: "Search downloads…";
+                                        text <=> root.search-query;
+                                        edited => { root.search-changed(self.text); }
+                                    }
+
+                                    SmallActionButton {
+                                        y: (parent.height - self.height) / 2;
+                                        label: "Clear Done";
+                                        clicked => { root.clear-completed(); }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                y: parent.height - 1px;
+                                height: 1px;
+                                background: Palette.border;
+                            }
+                        }
+
+                        // Downloads list
+                        Rectangle {
+                            vertical-stretch: 1;
+                            min-width: 0px;
+                            clip: true;
+                            background: Palette.bg;
+
+                            if root.downloads.length == 0: VerticalLayout {
+                                alignment: center;
+                                spacing: 6px;
+                                Text {
+                                    text: "No downloads here yet";
+                                    color: Palette.text;
+                                    font-size: 15px;
+                                    font-weight: 500;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: "Click \"+ Add URL\" or \"Batch\" to start downloading.";
+                                    color: Palette.text-muted;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                }
+                            }
+
+                            if root.downloads.length > 0: ListView {
+                                for item in root.downloads: Rectangle {
+                                    height: 76px;
+                                    width: parent.width;
+                                    clip: true;
+                                    background: root.selected-id == item.id
+                                        ? #1a2030
+                                        : (row-touch.has-hover ? #151820 : Palette.bg);
+
+                                    row-touch := TouchArea {
+                                        clicked => {
+                                            root.show-context-menu = false;
+                                            root.select-download(item.id);
+                                        }
+                                        double-clicked => {
+                                            root.show-context-menu = false;
+                                            root.open-file(item.id);
+                                        }
+                                        pointer-event(event) => {
+                                            if event.kind == PointerEventKind.up && event.button == PointerEventButton.right {
+                                                root.select-download(item.id);
+                                                root.context-id = item.id;
+                                                root.context-x = clamp(self.absolute-position.x + self.mouse-x, 8px, root.width - 178px);
+                                                root.context-y = clamp(self.absolute-position.y + self.mouse-y, 8px, root.height - 170px);
+                                                root.show-context-menu = true;
+                                            }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-left: 14px;
+                                        padding-right: 16px;
+                                        padding-top: 10px;
+                                        padding-bottom: 10px;
+                                        spacing: 12px;
+
+                                        if item.status == "completed": Rectangle {
+                                            width: 24px;
+                                            height: 24px;
+                                            horizontal-stretch: 0;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 12px;
+                                            background: #17362b;
+                                            border-width: 1px;
+                                            border-color: Palette.success;
+
+                                            Path {
+                                                width: 13px;
+                                                height: 13px;
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                                commands: "M 2 6.8 L 5.2 10 L 11 3.2";
+                                                stroke: Palette.success;
+                                                stroke-width: 2px;
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            spacing: 7px;
+
+                                            HorizontalLayout {
+                                                spacing: 12px;
+                                                min-width: 0px;
+
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+
+                                                    Text {
+                                                        horizontal-stretch: 1;
+                                                        min-width: 0px;
+                                                        text: item.filename;
+                                                        color: Palette.text;
+                                                        font-size: 13px;
+                                                        font-weight: 600;
+                                                        overflow: elide;
+                                                        vertical-alignment: center;
+                                                    }
+
+                                                    if item.status != "completed": Rectangle {
+                                                        height: 20px;
+                                                        width: 74px;
+                                                        horizontal-stretch: 0;
+                                                        y: (parent.height - self.height) / 2;
+                                                        border-radius: 4px;
+                                                        background: item.status == "downloading" ? #182b47
+                                                            : item.status == "failed" ? #3b1c22
+                                                            : item.status == "paused" ? #332a17
+                                                            : #232732;
+
+                                                        Text {
+                                                            text: item.status-label;
+                                                            color: item.status == "downloading" ? Palette.accent
+                                                                : item.status == "failed" ? Palette.danger
+                                                                : item.status == "paused" ? Palette.warning
+                                                                : Palette.text-muted;
+                                                            font-size: 10px;
+                                                            font-weight: 600;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    horizontal-stretch: 0;
+                                                    height: 26px;
+                                                    width: actions-row.preferred-width;
+                                                    opacity: (row-touch.has-hover || root.selected-id == item.id || folder-btn.hovered || remove-btn.hovered || pause-btn.hovered || resume-btn.hovered || verify-btn.hovered) ? 1.0 : 0.0;
+                                                    animate opacity { duration: 100ms; }
+
+                                                    actions-row := HorizontalLayout {
+                                                        spacing: 5px;
+                                                        pause-btn := IconActionButton {
+                                                            visible: item.can-pause;
+                                                            width: item.can-pause ? 28px : 0px;
+                                                            kind: "pause";
+                                                            clicked => { root.pause-download(item.id); }
+                                                        }
+                                                        resume-btn := IconActionButton {
+                                                            visible: item.can-resume;
+                                                            width: item.can-resume ? 28px : 0px;
+                                                            kind: "resume";
+                                                            tint: Palette.accent;
+                                                            clicked => { root.resume-download(item.id); }
+                                                        }
+                                                        verify-btn := IconActionButton {
+                                                            visible: item.can-verify;
+                                                            width: item.can-verify ? 28px : 0px;
+                                                            kind: "verify";
+                                                            tint: Palette.success;
+                                                            clicked => { root.verify-download(item.id); }
+                                                        }
+                                                        folder-btn := IconActionButton {
+                                                            kind: "folder";
+                                                            clicked => { root.show-in-folder(item.id); }
+                                                        }
+                                                        remove-btn := IconActionButton {
+                                                            kind: "remove";
+                                                            tint: Palette.danger;
+                                                            clicked => { root.remove-download(item.id); }
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                height: 6px;
+                                                min-width: 0px;
+                                                horizontal-stretch: 1;
+                                                border-radius: 3px;
+                                                background: #232834;
+
+                                                Rectangle {
+                                                    x: 0;
+                                                    height: parent.height;
+                                                    width: parent.width * clamp(item.progress, 0.0, 1.0);
+                                                    border-radius: 3px;
+                                                    background: item.status == "completed" ? Palette.success
+                                                        : item.status == "failed" ? Palette.danger
+                                                        : item.status == "paused" ? Palette.warning
+                                                        : Palette.accent;
+                                                }
+                                            }
+
+                                            HorizontalLayout {
+                                                spacing: 12px;
+                                                min-width: 0px;
+                                                Text {
+                                                    horizontal-stretch: 0;
+                                                    text: item.size-text + "  •  " + item.category;
+                                                    color: Palette.text-muted;
+                                                    font-size: 11px;
+                                                }
+                                                Text {
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    horizontal-alignment: right;
+                                                    text: item.status == "downloading"
+                                                        ? (item.speed-text + "  •  " + item.connections + " conn  •  ETA " + item.eta-text)
+                                                        : (item.status == "failed" ? item.error-message : item.url);
+                                                    color: item.status == "failed" ? Palette.danger : Palette.text-muted;
+                                                    font-size: 11px;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        y: parent.height - 1px;
+                                        height: 1px;
+                                        background: Palette.border;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Bottom Segment Map / Per-Segment Stats drawer
+                        if root.selected-id != "": Rectangle {
+                            height: 158px;
+                            min-width: 0px;
+                            clip: true;
+                            background: Palette.surface;
+
+                            Rectangle {
+                                y: 0;
+                                height: 1px;
+                                background: Palette.border;
+                            }
+
+                            VerticalLayout {
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    min-width: 0px;
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: "Segments  —  " + root.selected-filename;
+                                            color: Palette.text;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
+                                        if root.selected-verify-label != "": Text {
+                                            horizontal-stretch: 0;
+                                            text: root.selected-verify-label;
+                                            color: root.selected-verify-status == "failed" ? Palette.danger
+                                                : root.selected-verify-status == "verifying" ? Palette.accent
+                                                : Palette.success;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        horizontal-stretch: 0;
+                                        Text {
+                                            text: root.selected-sha256 != ""
+                                                ? ("SHA-256: " + root.selected-sha256 + "  •  " + root.selected-segments.length + " part(s)")
+                                                : (root.selected-segments.length + " part(s)");
+                                            color: Palette.text-muted;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                        }
+                                        if root.selected-sha256 != "": SmallActionButton {
+                                            label: root.copy-feedback != "" ? root.copy-feedback : "Copy Hash";
+                                            tint: root.copy-feedback != "" ? Palette.success : Palette.text;
+                                            clicked => { root.copy-sha256(); }
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 14px;
+                                    border-radius: 4px;
+                                    background: #232834;
+                                    clip: true;
+
+                                    for seg in root.selected-segments: Rectangle {
+                                        x: parent.width * clamp(seg.start-frac, 0.0, 1.0);
+                                        width: max(1px, parent.width * clamp(seg.width-frac, 0.0, 1.0) + 0.5px);
+                                        height: parent.height;
+                                        background: #2c3342;
+
+                                        Rectangle {
+                                            x: 0;
+                                            height: parent.height;
+                                            width: parent.width * clamp(seg.progress, 0.0, 1.0);
+                                            background: seg.state == "completed" ? Palette.success
+                                                : seg.state == "active" ? Palette.accent
+                                                : seg.state == "failed" ? Palette.danger
+                                                : Palette.warning;
+                                        }
+                                    }
+                                }
+
+                                ScrollView {
+                                    vertical-stretch: 1;
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        for seg in root.selected-segments: HorizontalLayout {
+                                            height: 20px;
+                                            spacing: 12px;
+
+                                            Text {
+                                                width: 54px;
+                                                text: seg.label;
+                                                color: Palette.text-muted;
+                                                font-size: 11px;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                width: 150px;
+                                                text: seg.range-text;
+                                                color: Palette.text;
+                                                font-size: 11px;
+                                                vertical-alignment: center;
+                                            }
+                                            Rectangle {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                height: 5px;
+                                                y: (parent.height - self.height) / 2;
+                                                border-radius: 2.5px;
+                                                background: #232834;
+                                                Rectangle {
+                                                    x: 0;
+                                                    height: parent.height;
+                                                    width: parent.width * clamp(seg.progress, 0.0, 1.0);
+                                                    border-radius: 2.5px;
+                                                    background: seg.state == "completed" ? Palette.success
+                                                        : seg.state == "active" ? Palette.accent
+                                                        : Palette.warning;
+                                                }
+                                            }
+                                            Text {
+                                                width: 78px;
+                                                text: seg.speed-text;
+                                                color: Palette.text-muted;
+                                                font-size: 11px;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Right-click context menu overlay
+        if root.show-context-menu: Rectangle {
+            background: transparent;
+            TouchArea {
+                clicked => { root.show-context-menu = false; }
+            }
+
+            Rectangle {
+                x: root.context-x;
+                y: root.context-y;
+                width: 168px;
+                height: 162px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Palette.border;
+                background: #1c2029;
+                drop-shadow-blur: 16px;
+                drop-shadow-color: #000000aa;
+
+                VerticalLayout {
+                    padding: 5px;
+                    spacing: 1px;
+
+                    ContextMenuItem {
+                        label: "Open";
+                        clicked => {
+                            root.show-context-menu = false;
+                            root.open-file(root.context-id);
+                        }
+                    }
+                    ContextMenuItem {
+                        label: "Show in Folder";
+                        clicked => {
+                            root.show-context-menu = false;
+                            root.show-in-folder(root.context-id);
+                        }
+                    }
+                    ContextMenuItem {
+                        label: "Refresh URL…";
+                        clicked => {
+                            root.show-context-menu = false;
+                            root.open-refresh-dialog(root.context-id);
+                        }
+                    }
+                    ContextMenuItem {
+                        label: "Redownload";
+                        clicked => {
+                            root.show-context-menu = false;
+                            root.redownload(root.context-id);
+                        }
+                    }
+                    ContextMenuItem {
+                        label: "Delete";
+                        tint: Palette.danger;
+                        clicked => {
+                            root.show-context-menu = false;
+                            root.remove-download(root.context-id);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Add Download Modal
+        if root.show-add-dialog: Rectangle {
+            background: #00000099;
+            TouchArea {}
+
+            Rectangle {
+                width: 520px;
+                height: 418px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Palette.border;
+                background: Palette.surface;
+
+                VerticalLayout {
+                    padding: 22px;
+                    spacing: 12px;
+
+                    Text {
+                        text: "Add New Download";
+                        color: Palette.text;
+                        font-size: 16px;
+                        font-weight: 600;
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text { text: "URL (HTTP, HTTPS, or .m3u8 HLS)"; color: Palette.text-muted; font-size: 11px; }
+                        LineEdit {
+                            placeholder-text: "https://example.com/file.iso";
+                            text <=> root.input-url;
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text { text: "Base Save Directory (auto-sorted into category subfolders)"; color: Palette.text-muted; font-size: 11px; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text <=> root.input-save-dir;
+                            }
+                            Button {
+                                text: "Browse…";
+                                clicked => { root.pick-folder(); }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Filename (optional)"; color: Palette.text-muted; font-size: 11px; }
+                            LineEdit {
+                                placeholder-text: "Auto-detect from server";
+                                text <=> root.input-filename;
+                            }
+                        }
+                        VerticalLayout {
+                            width: 110px;
+                            spacing: 4px;
+                            Text { text: "Max Conns"; color: Palette.text-muted; font-size: 11px; }
+                            SpinBox {
+                                minimum: 1;
+                                maximum: 32;
+                                value <=> root.input-max-connections;
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text { text: "Expected SHA-256 (optional)"; color: Palette.text-muted; font-size: 11px; }
+                        LineEdit {
+                            placeholder-text: "e.g. 601e30fbf5d9... or sha256:...";
+                            text <=> root.input-sha256;
+                        }
+                    }
+
+                    CheckBox {
+                        text: "Start downloading immediately";
+                        checked <=> root.input-start-now;
+                    }
+
+                    if root.dialog-error != "": Text {
+                        text: root.dialog-error;
+                        color: Palette.danger;
+                        font-size: 11px;
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 10px;
+                        Button {
+                            text: "Cancel";
+                            clicked => { root.show-add-dialog = false; }
+                        }
+                        Button {
+                            text: "Add Download";
+                            primary: true;
+                            clicked => { root.submit-download(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Batch / Mass Link Import Modal
+        if root.show-batch-dialog: Rectangle {
+            background: #00000099;
+            TouchArea {}
+
+            Rectangle {
+                width: 540px;
+                height: 360px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Palette.border;
+                background: Palette.surface;
+
+                VerticalLayout {
+                    padding: 22px;
+                    spacing: 12px;
+
+                    Text {
+                        text: "Batch Link Import";
+                        color: Palette.text;
+                        font-size: 16px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "Paste one URL per line, or use ranges like https://example.com/part[01-10].zip";
+                        color: Palette.text-muted;
+                        font-size: 11px;
+                    }
+
+                    TextEdit {
+                        vertical-stretch: 1;
+                        text <=> root.batch-urls;
+                    }
+
+                    if root.batch-error != "": Text {
+                        text: root.batch-error;
+                        color: Palette.danger;
+                        font-size: 11px;
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 10px;
+                        Button {
+                            text: "Cancel";
+                            clicked => { root.show-batch-dialog = false; }
+                        }
+                        Button {
+                            text: "Add All";
+                            primary: true;
+                            clicked => { root.submit-batch(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Refresh Expired URL Modal
+        if root.show-refresh-dialog: Rectangle {
+            background: #00000099;
+            TouchArea {}
+
+            Rectangle {
+                width: 500px;
+                height: 210px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Palette.border;
+                background: Palette.surface;
+
+                VerticalLayout {
+                    padding: 22px;
+                    spacing: 12px;
+
+                    Text {
+                        text: "Refresh Expired URL";
+                        color: Palette.text;
+                        font-size: 16px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "Keeps your existing progress and resumes from the new link.";
+                        color: Palette.text-muted;
+                        font-size: 11px;
+                    }
+
+                    LineEdit {
+                        placeholder-text: "https://...";
+                        text <=> root.refresh-url-input;
+                    }
+
+                    if root.refresh-error != "": Text {
+                        text: root.refresh-error;
+                        color: Palette.danger;
+                        font-size: 11px;
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 10px;
+                        Button {
+                            text: "Cancel";
+                            clicked => { root.show-refresh-dialog = false; }
+                        }
+                        Button {
+                            text: "Update & Resume";
+                            primary: true;
+                            clicked => { root.submit-refresh-url(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Overwrite / Rename Confirmation Modal
+        if root.show-redownload-dialog: Rectangle {
+            background: #00000099;
+            TouchArea {}
+
+            Rectangle {
+                width: 460px;
+                height: 196px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Palette.border;
+                background: Palette.surface;
+
+                VerticalLayout {
+                    padding: 22px;
+                    spacing: 12px;
+
+                    Text {
+                        text: "File Already Exists";
+                        color: Palette.text;
+                        font-size: 16px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "\"" + root.redownload-filename + "\" already exists on disk. Overwrite it or save as a renamed copy?";
+                        color: Palette.text-muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 10px;
+                        Button {
+                            text: "Cancel";
+                            clicked => { root.show-redownload-dialog = false; }
+                        }
+                        Button {
+                            text: "Overwrite";
+                            clicked => {
+                                root.show-redownload-dialog = false;
+                                root.confirm-redownload(root.redownload-id, true);
+                            }
+                        }
+                        Button {
+                            text: "Rename";
+                            primary: true;
+                            clicked => {
+                                root.show-redownload-dialog = false;
+                                root.confirm-redownload(root.redownload-id, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

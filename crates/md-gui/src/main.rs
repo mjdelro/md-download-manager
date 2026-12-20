@@ -1,0 +1,1060 @@
+mod platform;
+mod tray;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use md_core::{
+    expand_batch_urls, AddDownloadRequest, Category, Database, DownloadManager, DownloadSnapshot,
+    DownloadStatus, EngineConfig, RedownloadMode, SegmentState, VerificationStatus,
+    DEFAULT_API_PORT,
+};
+use slint::{Model, ModelRc, SharedString, VecModel};
+
+slint::include_modules!();
+
+const SPEED_PRESETS: [Option<u64>; 5] = [
+    None,
+    Some(1024 * 1024),
+    Some(5 * 1024 * 1024),
+    Some(10 * 1024 * 1024),
+    Some(25 * 1024 * 1024),
+];
+
+struct UiModels {
+    downloads: Rc<VecModel<DownloadItem>>,
+    download_ids: Vec<String>,
+    row_sigs: Vec<u64>,
+    segments: Rc<VecModel<SegmentItem>>,
+    last_seg_sig: u64,
+}
+
+impl UiModels {
+    fn new() -> Self {
+        Self {
+            downloads: Rc::new(VecModel::default()),
+            download_ids: Vec::new(),
+            row_sigs: Vec::new(),
+            segments: Rc::new(VecModel::default()),
+            last_seg_sig: 0,
+        }
+    }
+
+    fn bind(&self, ui: &MainWindow) {
+        ui.set_downloads(ModelRc::from(self.downloads.clone()));
+        ui.set_selected_segments(ModelRc::from(self.segments.clone()));
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("md_core=info,md_gui=info")),
+        )
+        .init();
+
+    let cli_url = std::env::args()
+        .nth(1)
+        .filter(|a| a.starts_with("http://") || a.starts_with("https://"));
+
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?,
+    );
+
+    let data_dir = dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("md-download-manager");
+    let db_path = data_dir.join("md.sqlite3");
+    let default_save_dir = dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
+
+    let db = Database::open(&db_path)?;
+    let mgr = {
+        let _guard = runtime.enter();
+        DownloadManager::new(db, EngineConfig::default())?
+    };
+    let _sched = {
+        let _guard = runtime.enter();
+        mgr.spawn_scheduler_loop(Duration::from_secs(5))
+    };
+    let _api = {
+        let _guard = runtime.enter();
+        md_core::spawn_loopback(mgr.clone(), default_save_dir.clone(), DEFAULT_API_PORT)
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        use slint::winit_030::winit::platform::wayland::WindowAttributesExtWayland;
+        use slint::winit_030::winit::platform::x11::WindowAttributesExtX11;
+        let _ = slint::BackendSelector::new()
+            .with_winit_window_attributes_hook(|attrs| {
+                let attrs = WindowAttributesExtWayland::with_name(
+                    attrs,
+                    "md-download-manager",
+                    "md-download-manager",
+                );
+                WindowAttributesExtX11::with_name(
+                    attrs,
+                    "md-download-manager",
+                    "md-download-manager",
+                )
+            })
+            .select();
+    }
+
+    let ui = MainWindow::new()?;
+    ui.set_input_save_dir(SharedString::from(default_save_dir.to_string_lossy().as_ref()));
+
+    let models = Rc::new(std::cell::RefCell::new(UiModels::new()));
+    models.borrow().bind(&ui);
+
+    let tray_handle: Arc<Mutex<Option<Arc<tray::TrayHandle>>>> = Arc::new(Mutex::new(None));
+    {
+        let mgr_clone = mgr.clone();
+        let ui_weak = ui.as_weak();
+        let rt = Arc::clone(&runtime);
+        let tray_slot = Arc::clone(&tray_handle);
+        runtime.spawn(async move {
+            if let Some(handle) = tray::spawn_tray(mgr_clone, ui_weak, rt).await {
+                *tray_slot.lock().unwrap() = Some(Arc::new(handle));
+            }
+        });
+    }
+
+    let latest_snapshots: Arc<Mutex<Vec<DownloadSnapshot>>> =
+        Arc::new(Mutex::new(mgr.list_snapshots()));
+
+    let prev_statuses: Arc<Mutex<HashMap<String, DownloadStatus>>> = Arc::new(Mutex::new(
+        latest_snapshots
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| (s.id.clone(), s.status))
+            .collect(),
+    ));
+
+    refresh_ui(&ui, &models, &latest_snapshots.lock().unwrap());
+
+    if let Some(url) = cli_url {
+        ui.set_input_url(SharedString::from(url));
+        ui.set_show_add_dialog(true);
+    }
+
+    // Close-to-tray when active downloads exist and tray is available; otherwise quit cleanly.
+    {
+        let snaps_cache = Arc::clone(&latest_snapshots);
+        let tray_slot = Arc::clone(&tray_handle);
+        ui.window().on_close_requested(move || {
+            let has_active = snaps_cache.lock().unwrap().iter().any(|s| {
+                matches!(s.status, DownloadStatus::Probing | DownloadStatus::Downloading)
+            });
+            let has_tray = tray_slot.lock().unwrap().is_some();
+            if has_active && has_tray {
+                slint::CloseRequestResponse::HideWindow
+            } else {
+                let _ = slint::quit_event_loop();
+                slint::CloseRequestResponse::HideWindow
+            }
+        });
+    }
+
+    // Push coalesced snapshots from tokio runtime onto Slint event loop.
+    {
+        let mut rx = mgr.subscribe();
+        let ui_weak = ui.as_weak();
+        let snaps_cache = Arc::clone(&latest_snapshots);
+        let tray_slot = Arc::clone(&tray_handle);
+        let statuses_map = Arc::clone(&prev_statuses);
+        let refresh_pending = Arc::new(AtomicBool::new(false));
+        thread_local! {
+            static UI_MODELS: std::cell::RefCell<Option<Rc<std::cell::RefCell<UiModels>>>> = const { std::cell::RefCell::new(None) };
+        }
+        UI_MODELS.with(|c| *c.borrow_mut() = Some(models.clone()));
+
+        runtime.spawn(async move {
+            let mut last_tray_update = Instant::now() - Duration::from_secs(10);
+            let mut last_tray_active: usize = usize::MAX;
+
+            loop {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+                let snaps = rx.borrow().clone();
+
+                {
+                    let mut prev = statuses_map.lock().unwrap();
+                    for s in &snaps {
+                        let old = prev.insert(s.id.clone(), s.status);
+                        if let Some(old_status) = old {
+                            if old_status != DownloadStatus::Completed
+                                && s.status == DownloadStatus::Completed
+                            {
+                                let body = match s.verification_status {
+                                    VerificationStatus::ChecksumVerified => {
+                                        format!("{} (SHA-256 verified)", s.filename)
+                                    }
+                                    VerificationStatus::Verified => {
+                                        format!("{} (verified)", s.filename)
+                                    }
+                                    VerificationStatus::Failed => {
+                                        format!("{} (verification failed!)", s.filename)
+                                    }
+                                    _ => s.filename.clone(),
+                                };
+                                platform::send_notification("Download Complete", &body);
+                            } else if old_status != DownloadStatus::Failed
+                                && s.status == DownloadStatus::Failed
+                            {
+                                let msg = s.error_message.as_deref().unwrap_or("Unknown error");
+                                platform::send_notification(
+                                    "Download Failed",
+                                    &format!("{}: {msg}", s.filename),
+                                );
+                            }
+                        }
+                    }
+                }
+
+                let active_count = snaps
+                    .iter()
+                    .filter(|s| matches!(s.status, DownloadStatus::Probing | DownloadStatus::Downloading))
+                    .count();
+                let total_speed: u64 = snaps
+                    .iter()
+                    .filter(|s| matches!(s.status, DownloadStatus::Probing | DownloadStatus::Downloading))
+                    .map(|s| s.speed_bps)
+                    .sum();
+
+                if active_count != last_tray_active || last_tray_update.elapsed() >= Duration::from_secs(1) {
+                    last_tray_active = active_count;
+                    last_tray_update = Instant::now();
+                    let tray_opt = tray_slot.lock().unwrap().clone();
+                    if let Some(tray) = tray_opt {
+                        tray.update(active_count, format_speed(total_speed)).await;
+                    }
+                }
+
+                *snaps_cache.lock().unwrap() = snaps;
+
+                if !refresh_pending.swap(true, Ordering::AcqRel) {
+                    let ui_weak = ui_weak.clone();
+                    let snaps_cache = Arc::clone(&snaps_cache);
+                    let flag = Arc::clone(&refresh_pending);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        flag.store(false, Ordering::Release);
+                        if let Some(ui) = ui_weak.upgrade() {
+                            UI_MODELS.with(|c| {
+                                if let Some(ref m) = *c.borrow() {
+                                    let latest = snaps_cache.lock().unwrap().clone();
+                                    refresh_ui(&ui, m, &latest);
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    // Open Add Download dialog with clipboard URL auto-fill.
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_open_add_dialog(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            if ui.get_input_url().trim().is_empty() {
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    if let Ok(text) = cb.get_text() {
+                        let t = text.trim();
+                        if t.starts_with("http://") || t.starts_with("https://") {
+                            ui.set_input_url(SharedString::from(t));
+                        }
+                    }
+                }
+            }
+            ui.set_dialog_error(SharedString::from(""));
+            ui.set_show_add_dialog(true);
+        });
+    }
+
+    // Global speed limiter
+    {
+        let mgr_clone = mgr.clone();
+        ui.on_speed_limit_changed(move |idx| {
+            let limit = SPEED_PRESETS.get(idx as usize).copied().flatten();
+            mgr_clone.set_speed_limit_bps(limit);
+        });
+    }
+
+    // Copy full SHA-256
+    {
+        let ui_weak = ui.as_weak();
+        let snaps_cache = Arc::clone(&latest_snapshots);
+        let rt = Arc::clone(&runtime);
+        ui.on_copy_sha256(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let selected = ui.get_selected_id().to_string();
+            let full_hash = snaps_cache
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|s| s.id == selected)
+                .and_then(|s| s.actual_sha256.clone());
+            if let Some(hash) = full_hash {
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_text(hash);
+                    ui.set_copy_feedback(SharedString::from("Copied!"));
+                    let ui_weak_reset = ui.as_weak();
+                    rt.spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_weak_reset.upgrade() {
+                                ui.set_copy_feedback(SharedString::from(""));
+                            }
+                        });
+                    });
+                }
+            }
+        });
+    }
+
+    // Filter / Search / Sort / Select
+    {
+        let ui_weak = ui.as_weak();
+        let snaps_cache = Arc::clone(&latest_snapshots);
+        let models_c = models.clone();
+        ui.on_filter_changed(move |filter| {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_active_filter(filter);
+                refresh_ui(&ui, &models_c, &snaps_cache.lock().unwrap());
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let snaps_cache = Arc::clone(&latest_snapshots);
+        let models_c = models.clone();
+        ui.on_search_changed(move |query| {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_search_query(query);
+                refresh_ui(&ui, &models_c, &snaps_cache.lock().unwrap());
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let snaps_cache = Arc::clone(&latest_snapshots);
+        let models_c = models.clone();
+        ui.on_sort_changed(move |col| {
+            if let Some(ui) = ui_weak.upgrade() {
+                if ui.get_sort_by() == col {
+                    ui.set_sort_asc(!ui.get_sort_asc());
+                } else {
+                    ui.set_sort_by(col.clone());
+                    ui.set_sort_asc(col != "date");
+                }
+                refresh_ui(&ui, &models_c, &snaps_cache.lock().unwrap());
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let snaps_cache = Arc::clone(&latest_snapshots);
+        let models_c = models.clone();
+        ui.on_select_download(move |id| {
+            if let Some(ui) = ui_weak.upgrade() {
+                if ui.get_selected_id() == id {
+                    ui.set_selected_id(SharedString::from(""));
+                } else {
+                    ui.set_selected_id(id);
+                }
+                models_c.borrow_mut().last_seg_sig = 0;
+                refresh_ui(&ui, &models_c, &snaps_cache.lock().unwrap());
+            }
+        });
+    }
+
+    // Optimistic Pause / Resume / Verify / Clear Completed / Remove / Redownload
+    {
+        let mgr_clone = mgr.clone();
+        let ui_weak = ui.as_weak();
+        let snaps_cache = Arc::clone(&latest_snapshots);
+        let models_c = models.clone();
+        let rt = Arc::clone(&runtime);
+        ui.on_pause_download(move |id| {
+            let id_str = id.to_string();
+            {
+                let mut snaps = snaps_cache.lock().unwrap();
+                if let Some(s) = snaps.iter_mut().find(|s| s.id == id_str) {
+                    if matches!(s.status, DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Queued) {
+                        s.status = DownloadStatus::Paused;
+                        s.speed_bps = 0;
+                        s.active_connections = 0;
+                    } else if matches!(s.status, DownloadStatus::Paused | DownloadStatus::Failed) {
+                        s.status = DownloadStatus::Probing;
+                        drop(snaps);
+                        let _guard = rt.enter();
+                        let _ = mgr_clone.resume_download(&id_str);
+                        if let Some(ui) = ui_weak.upgrade() {
+                            refresh_ui(&ui, &models_c, &snaps_cache.lock().unwrap());
+                        }
+                        return;
+                    }
+                }
+                if let Some(ui) = ui_weak.upgrade() {
+                    refresh_ui(&ui, &models_c, &snaps);
+                }
+            }
+            let _guard = rt.enter();
+            let _ = mgr_clone.pause_download(&id_str);
+        });
+    }
+    {
+        let mgr_clone = mgr.clone();
+        let ui_weak = ui.as_weak();
+        let snaps_cache = Arc::clone(&latest_snapshots);
+        let models_c = models.clone();
+        let rt = Arc::clone(&runtime);
+        ui.on_resume_download(move |id| {
+            let id_str = id.to_string();
+            {
+                let mut snaps = snaps_cache.lock().unwrap();
+                if let Some(s) = snaps.iter_mut().find(|s| s.id == id_str) {
+                    s.status = DownloadStatus::Probing;
+                    s.error_message = None;
+                }
+                if let Some(ui) = ui_weak.upgrade() {
+                    refresh_ui(&ui, &models_c, &snaps);
+                }
+            }
+            let _guard = rt.enter();
+            let _ = mgr_clone.resume_download(&id_str);
+        });
+    }
+    {
+        let mgr_clone = mgr.clone();
+        let ui_weak = ui.as_weak();
+        let snaps_cache = Arc::clone(&latest_snapshots);
+        let models_c = models.clone();
+        let rt = Arc::clone(&runtime);
+        ui.on_verify_download(move |id| {
+            let id_str = id.to_string();
+            {
+                let mut snaps = snaps_cache.lock().unwrap();
+                if let Some(s) = snaps.iter_mut().find(|s| s.id == id_str) {
+                    s.verification_status = VerificationStatus::Verifying;
+                    s.error_message = None;
+                }
+                if let Some(ui) = ui_weak.upgrade() {
+                    refresh_ui(&ui, &models_c, &snaps);
+                }
+            }
+            let _guard = rt.enter();
+            let _ = mgr_clone.verify_download(&id_str);
+        });
+    }
+    {
+        let mgr_clone = mgr.clone();
+        let ui_weak = ui.as_weak();
+        let snaps_cache = Arc::clone(&latest_snapshots);
+        let models_c = models.clone();
+        let rt = Arc::clone(&runtime);
+        ui.on_clear_completed(move || {
+            {
+                let mut snaps = snaps_cache.lock().unwrap();
+                snaps.retain(|s| s.status != DownloadStatus::Completed);
+                if let Some(ui) = ui_weak.upgrade() {
+                    let sel = ui.get_selected_id().to_string();
+                    if !snaps.iter().any(|s| s.id == sel) {
+                        ui.set_selected_id(SharedString::from(""));
+                    }
+                    refresh_ui(&ui, &models_c, &snaps);
+                }
+            }
+            let _guard = rt.enter();
+            let _ = mgr_clone.clear_completed();
+        });
+    }
+    {
+        let default_dir = default_save_dir.clone();
+        ui.on_open_download_dir(move || {
+            platform::open_directory(&default_dir);
+        });
+    }
+    {
+        let snaps_cache = Arc::clone(&latest_snapshots);
+        ui.on_open_file(move |id| {
+            let target = snaps_cache
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|s| s.id == id.as_str())
+                .map(|s| s.save_dir.join(&s.filename));
+            if let Some(path) = target {
+                platform::open_file(&path);
+            }
+        });
+    }
+    {
+        let snaps_cache = Arc::clone(&latest_snapshots);
+        let default_dir = default_save_dir.clone();
+        ui.on_show_in_folder(move |id| {
+            let target = snaps_cache
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|s| s.id == id.as_str())
+                .map(|s| s.save_dir.join(&s.filename));
+            if let Some(path) = target {
+                platform::show_in_folder(&path);
+            } else {
+                platform::open_directory(&default_dir);
+            }
+        });
+    }
+    {
+        let mgr_clone = mgr.clone();
+        let ui_weak = ui.as_weak();
+        let snaps_cache = Arc::clone(&latest_snapshots);
+        let models_c = models.clone();
+        let rt = Arc::clone(&runtime);
+        ui.on_remove_download(move |id| {
+            let id_str = id.to_string();
+            {
+                let mut snaps = snaps_cache.lock().unwrap();
+                snaps.retain(|s| s.id != id_str);
+                if let Some(ui) = ui_weak.upgrade() {
+                    if ui.get_selected_id() == id {
+                        ui.set_selected_id(SharedString::from(""));
+                    }
+                    refresh_ui(&ui, &models_c, &snaps);
+                }
+            }
+            let _guard = rt.enter();
+            let _ = mgr_clone.remove_download(&id_str, false);
+        });
+    }
+    {
+        let mgr_clone = mgr.clone();
+        let ui_weak = ui.as_weak();
+        let snaps_cache = Arc::clone(&latest_snapshots);
+        let rt = Arc::clone(&runtime);
+        ui.on_redownload(move |id| {
+            let id_str = id.to_string();
+            let existing = snaps_cache
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|s| s.id == id_str)
+                .map(|s| (s.filename.clone(), s.save_dir.join(&s.filename)));
+
+            if let Some((filename, path)) = existing {
+                if path.exists() {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_redownload_id(SharedString::from(id_str));
+                        ui.set_redownload_filename(SharedString::from(filename));
+                        ui.set_show_redownload_dialog(true);
+                    }
+                    return;
+                }
+            }
+
+            let _guard = rt.enter();
+            let _ = mgr_clone.redownload_with_mode(&id_str, RedownloadMode::Overwrite);
+        });
+    }
+    {
+        let mgr_clone = mgr.clone();
+        let rt = Arc::clone(&runtime);
+        ui.on_confirm_redownload(move |id, overwrite| {
+            let mode = if overwrite {
+                RedownloadMode::Overwrite
+            } else {
+                RedownloadMode::Rename
+            };
+            let _guard = rt.enter();
+            let _ = mgr_clone.redownload_with_mode(id.as_str(), mode);
+        });
+    }
+
+    // Refresh expired URL modal
+    {
+        let ui_weak = ui.as_weak();
+        let snaps_cache = Arc::clone(&latest_snapshots);
+        ui.on_open_refresh_dialog(move |id| {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let current_url = snaps_cache
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|s| s.id == id.as_str())
+                .map(|s| s.url.clone())
+                .unwrap_or_default();
+            ui.set_refresh_id(id);
+            ui.set_refresh_url_input(SharedString::from(current_url));
+            ui.set_refresh_error(SharedString::from(""));
+            ui.set_show_refresh_dialog(true);
+        });
+    }
+    {
+        let mgr_clone = mgr.clone();
+        let ui_weak = ui.as_weak();
+        let rt = Arc::clone(&runtime);
+        ui.on_submit_refresh_url(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let id = ui.get_refresh_id().to_string();
+            let new_url = ui.get_refresh_url_input().trim().to_string();
+            if new_url.is_empty() {
+                ui.set_refresh_error(SharedString::from("Please enter a valid URL."));
+                return;
+            }
+            let _guard = rt.enter();
+            match mgr_clone.refresh_url(&id, &new_url) {
+                Ok(()) => {
+                    ui.set_show_refresh_dialog(false);
+                    ui.set_refresh_error(SharedString::from(""));
+                }
+                Err(err) => {
+                    ui.set_refresh_error(SharedString::from(err.to_string()));
+                }
+            }
+        });
+    }
+
+    // Batch link import modal
+    {
+        let mgr_clone = mgr.clone();
+        let ui_weak = ui.as_weak();
+        let default_dir = default_save_dir.clone();
+        let rt = Arc::clone(&runtime);
+        ui.on_submit_batch(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let raw = ui.get_batch_urls().to_string();
+            let urls = expand_batch_urls(&raw);
+            if urls.is_empty() {
+                ui.set_batch_error(SharedString::from("No valid http:// or https:// URLs found."));
+                return;
+            }
+            let base_dir_str = ui.get_input_save_dir().trim().to_string();
+            let save_dir = if base_dir_str.is_empty() {
+                default_dir.clone()
+            } else {
+                PathBuf::from(base_dir_str)
+            };
+
+            let _guard = rt.enter();
+            for url in urls {
+                let _ = mgr_clone.add_download(AddDownloadRequest {
+                    url,
+                    save_dir: save_dir.clone(),
+                    filename: None,
+                    queue_id: None,
+                    max_connections: None,
+                    expected_sha256: None,
+                    start_immediately: true,
+                });
+            }
+            ui.set_batch_urls(SharedString::from(""));
+            ui.set_batch_error(SharedString::from(""));
+            ui.set_show_batch_dialog(false);
+        });
+    }
+
+    // Native folder picker
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_pick_folder(move || {
+            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_input_save_dir(SharedString::from(folder.to_string_lossy().as_ref()));
+                }
+            }
+        });
+    }
+
+    // Add Download submission
+    {
+        let ui_weak = ui.as_weak();
+        let mgr_clone = mgr.clone();
+        let rt = Arc::clone(&runtime);
+        ui.on_submit_download(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let url = ui.get_input_url().trim().to_string();
+            let save_dir = ui.get_input_save_dir().trim().to_string();
+            let filename = ui.get_input_filename().trim().to_string();
+            let expected_sha256 = ui.get_input_sha256().trim().to_string();
+            let max_conn = ui.get_input_max_connections().max(1) as u32;
+            let start_now = ui.get_input_start_now();
+
+            if url.is_empty() {
+                ui.set_dialog_error(SharedString::from("Please enter a valid HTTP/HTTPS URL."));
+                return;
+            }
+            if save_dir.is_empty() {
+                ui.set_dialog_error(SharedString::from("Please choose a save directory."));
+                return;
+            }
+
+            let req = AddDownloadRequest {
+                url,
+                save_dir: PathBuf::from(save_dir),
+                filename: if filename.is_empty() { None } else { Some(filename) },
+                queue_id: None,
+                max_connections: Some(max_conn),
+                expected_sha256: if expected_sha256.is_empty() {
+                    None
+                } else {
+                    Some(expected_sha256)
+                },
+                start_immediately: start_now,
+            };
+
+            let _guard = rt.enter();
+            match mgr_clone.add_download(req) {
+                Ok(rec) => {
+                    ui.set_selected_id(SharedString::from(rec.id));
+                    ui.set_input_url(SharedString::from(""));
+                    ui.set_input_filename(SharedString::from(""));
+                    ui.set_input_sha256(SharedString::from(""));
+                    ui.set_dialog_error(SharedString::from(""));
+                    ui.set_show_add_dialog(false);
+                }
+                Err(err) => {
+                    ui.set_dialog_error(SharedString::from(err.to_string()));
+                }
+            }
+        });
+    }
+
+    ui.run()?;
+    Ok(())
+}
+
+fn refresh_ui(
+    ui: &MainWindow,
+    models: &Rc<std::cell::RefCell<UiModels>>,
+    snaps: &[DownloadSnapshot],
+) {
+    let filter = ui.get_active_filter().to_string();
+    let query = ui.get_search_query().trim().to_ascii_lowercase();
+    let selected_id = ui.get_selected_id().to_string();
+
+    let mut count_all = 0;
+    let mut count_downloading = 0;
+    let mut count_completed = 0;
+    let mut count_paused = 0;
+    let mut count_failed = 0;
+    let mut total_speed: u64 = 0;
+
+    let mut cat_compressed = 0;
+    let mut cat_documents = 0;
+    let mut cat_music = 0;
+    let mut cat_programs = 0;
+    let mut cat_video = 0;
+    let mut cat_general = 0;
+
+    for s in snaps {
+        count_all += 1;
+        match s.status {
+            DownloadStatus::Probing | DownloadStatus::Downloading => {
+                count_downloading += 1;
+                total_speed += s.speed_bps;
+            }
+            DownloadStatus::Completed => count_completed += 1,
+            DownloadStatus::Paused | DownloadStatus::Queued => count_paused += 1,
+            DownloadStatus::Failed => count_failed += 1,
+        }
+        match s.category {
+            Category::Compressed => cat_compressed += 1,
+            Category::Documents => cat_documents += 1,
+            Category::Music => cat_music += 1,
+            Category::Programs => cat_programs += 1,
+            Category::Video => cat_video += 1,
+            Category::General => cat_general += 1,
+        }
+    }
+
+    ui.set_count_all(count_all);
+    ui.set_count_downloading(count_downloading);
+    ui.set_count_completed(count_completed);
+    ui.set_count_paused(count_paused);
+    ui.set_count_failed(count_failed);
+    ui.set_cat_compressed(cat_compressed);
+    ui.set_cat_documents(cat_documents);
+    ui.set_cat_music(cat_music);
+    ui.set_cat_programs(cat_programs);
+    ui.set_cat_video(cat_video);
+    ui.set_cat_general(cat_general);
+    ui.set_active_count(count_downloading);
+    ui.set_total_speed_text(SharedString::from(format_speed(total_speed)));
+
+    let mut filtered_snaps: Vec<&DownloadSnapshot> = snaps
+        .iter()
+        .filter(|s| {
+            let status_match = if let Some(cat_key) = filter.strip_prefix("cat:") {
+                s.category.as_str() == cat_key
+            } else {
+                match filter.as_str() {
+                    "downloading" => matches!(s.status, DownloadStatus::Probing | DownloadStatus::Downloading),
+                    "completed" => s.status == DownloadStatus::Completed,
+                    "paused" => matches!(s.status, DownloadStatus::Paused | DownloadStatus::Queued),
+                    "failed" => s.status == DownloadStatus::Failed,
+                    _ => true,
+                }
+            };
+            if !status_match {
+                return false;
+            }
+            if query.is_empty() {
+                return true;
+            }
+            s.filename.to_ascii_lowercase().contains(&query)
+                || s.url.to_ascii_lowercase().contains(&query)
+                || s.category.display_name().to_ascii_lowercase().contains(&query)
+        })
+        .collect();
+
+    let sort_by = ui.get_sort_by().to_string();
+    let sort_asc = ui.get_sort_asc();
+    filtered_snaps.sort_by(|a, b| {
+        let ord = match sort_by.as_str() {
+            "name" => a.filename.to_ascii_lowercase().cmp(&b.filename.to_ascii_lowercase()),
+            "type" => {
+                let ext = |name: &str| {
+                    std::path::Path::new(name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                };
+                ext(&a.filename)
+                    .cmp(&ext(&b.filename))
+                    .then_with(|| a.filename.to_ascii_lowercase().cmp(&b.filename.to_ascii_lowercase()))
+            }
+            _ => a.created_at.cmp(&b.created_at),
+        };
+        if sort_asc { ord } else { ord.reverse() }
+    });
+
+    use std::hash::{Hash, Hasher};
+    let new_ids: Vec<String> = filtered_snaps.iter().map(|s| s.id.clone()).collect();
+    let new_sigs: Vec<u64> = filtered_snaps
+        .iter()
+        .map(|s| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.id.hash(&mut h);
+            s.filename.hash(&mut h);
+            s.status.as_str().hash(&mut h);
+            s.downloaded_bytes.hash(&mut h);
+            s.total_bytes.hash(&mut h);
+            s.speed_bps.hash(&mut h);
+            s.active_connections.hash(&mut h);
+            s.verification_status.as_str().hash(&mut h);
+            s.error_message.hash(&mut h);
+            h.finish()
+        })
+        .collect();
+
+    let to_item = |s: &DownloadSnapshot| DownloadItem {
+        id: SharedString::from(s.id.as_str()),
+        filename: SharedString::from(s.filename.as_str()),
+        url: SharedString::from(s.url.as_str()),
+        category: SharedString::from(s.category.display_name()),
+        status: SharedString::from(s.status.as_str()),
+        status_label: SharedString::from(status_label(s.status)),
+        size_text: SharedString::from(match s.total_bytes {
+            Some(total) => format!("{} / {}", format_bytes(s.downloaded_bytes), format_bytes(total)),
+            None => format_bytes(s.downloaded_bytes),
+        }),
+        speed_text: SharedString::from(format_speed(s.speed_bps)),
+        eta_text: SharedString::from(format_eta(s.eta_secs())),
+        connections: s.active_connections as i32,
+        progress: s.progress_fraction(),
+        error_message: SharedString::from(s.error_message.as_deref().unwrap_or("")),
+        can_pause: matches!(
+            s.status,
+            DownloadStatus::Queued | DownloadStatus::Probing | DownloadStatus::Downloading
+        ),
+        can_resume: matches!(s.status, DownloadStatus::Paused | DownloadStatus::Failed),
+        can_verify: s.status == DownloadStatus::Completed
+            && s.verification_status != VerificationStatus::Verifying,
+    };
+
+    let mut m = models.borrow_mut();
+
+    // O(active) diffing: skip allocating SharedStrings and calling set_row_data for unchanged rows.
+    if m.download_ids == new_ids && m.downloads.row_count() == filtered_snaps.len() {
+        for (idx, (s, &sig)) in filtered_snaps.iter().zip(new_sigs.iter()).enumerate() {
+            if m.row_sigs.get(idx).copied() != Some(sig) {
+                m.downloads.set_row_data(idx, to_item(s));
+            }
+        }
+        m.row_sigs = new_sigs;
+    } else {
+        let items: Vec<DownloadItem> = filtered_snaps.into_iter().map(to_item).collect();
+        m.download_ids = new_ids;
+        m.row_sigs = new_sigs;
+        m.downloads.set_vec(items);
+    }
+
+    if let Some(sel) = snaps.iter().find(|s| s.id == selected_id) {
+        ui.set_selected_filename(SharedString::from(sel.filename.as_str()));
+        ui.set_selected_error(SharedString::from(sel.error_message.as_deref().unwrap_or("")));
+        ui.set_selected_verify_status(SharedString::from(sel.verification_status.as_str()));
+        ui.set_selected_verify_label(SharedString::from(match sel.verification_status {
+            VerificationStatus::None => "",
+            VerificationStatus::Verifying => "VERIFYING…",
+            VerificationStatus::Verified => "VERIFIED (SIZE + SEGMENTS)",
+            VerificationStatus::ChecksumVerified => "SHA-256 VERIFIED",
+            VerificationStatus::Failed => "VERIFY FAILED",
+        }));
+        let sha_short = sel
+            .actual_sha256
+            .as_deref()
+            .map(|h| {
+                if h.len() > 16 {
+                    format!("{}…{}", &h[..10], &h[h.len() - 6..])
+                } else {
+                    h.to_string()
+                }
+            })
+            .unwrap_or_default();
+        ui.set_selected_sha256(SharedString::from(sha_short));
+
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        sel.id.hash(&mut hasher);
+        sel.segments.len().hash(&mut hasher);
+        for seg in &sel.segments {
+            seg.id.hash(&mut hasher);
+            seg.cursor_byte.hash(&mut hasher);
+            seg.end_byte.hash(&mut hasher);
+            seg.speed_bps.hash(&mut hasher);
+            seg.state.as_str().hash(&mut hasher);
+        }
+        let sig = hasher.finish();
+
+        if sig != m.last_seg_sig {
+            m.last_seg_sig = sig;
+            let total = sel.total_bytes.unwrap_or(0).max(1) as f64;
+            let seg_items: Vec<SegmentItem> = sel
+                .segments
+                .iter()
+                .enumerate()
+                .map(|(i, seg)| {
+                    let seg_total = seg.total();
+                    let progress = match seg_total {
+                        Some(t) if t > 0 => (seg.downloaded() as f64 / t as f64).clamp(0.0, 1.0) as f32,
+                        _ if seg.state == SegmentState::Completed => 1.0,
+                        _ => 0.0,
+                    };
+                    let start_frac = if sel.total_bytes.is_some() {
+                        (seg.start_byte as f64 / total).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
+                    let width_frac = match (sel.total_bytes, seg_total) {
+                        (Some(_), Some(t)) => (t as f64 / total).clamp(0.0, 1.0) as f32,
+                        _ => 1.0,
+                    };
+                    let range_text = match seg.end_byte {
+                        Some(end) => format!("{} – {}", format_bytes(seg.start_byte), format_bytes(end)),
+                        None => format!("{} – ?", format_bytes(seg.start_byte)),
+                    };
+                    SegmentItem {
+                        id: seg.id as i32,
+                        label: SharedString::from(format!("Part {}", i + 1)),
+                        range_text: SharedString::from(range_text),
+                        speed_text: SharedString::from(match seg.state {
+                            SegmentState::Completed => "Done".to_string(),
+                            SegmentState::Active => format_speed(seg.speed_bps),
+                            SegmentState::Failed => "Failed".to_string(),
+                            SegmentState::Pending => "Pending".to_string(),
+                        }),
+                        progress,
+                        start_frac,
+                        width_frac,
+                        state: SharedString::from(seg.state.as_str()),
+                    }
+                })
+                .collect();
+
+            if m.segments.row_count() == seg_items.len() {
+                for (idx, seg) in seg_items.into_iter().enumerate() {
+                    m.segments.set_row_data(idx, seg);
+                }
+            } else {
+                m.segments.set_vec(seg_items);
+            }
+        }
+    } else if m.segments.row_count() > 0 || !ui.get_selected_filename().is_empty() {
+        m.last_seg_sig = 0;
+        ui.set_selected_filename(SharedString::from(""));
+        ui.set_selected_error(SharedString::from(""));
+        ui.set_selected_verify_status(SharedString::from("none"));
+        ui.set_selected_verify_label(SharedString::from(""));
+        ui.set_selected_sha256(SharedString::from(""));
+        m.segments.set_vec(Vec::new());
+    }
+}
+
+fn status_label(status: DownloadStatus) -> &'static str {
+    match status {
+        DownloadStatus::Queued => "QUEUED",
+        DownloadStatus::Probing => "PROBING",
+        DownloadStatus::Downloading => "ACTIVE",
+        DownloadStatus::Paused => "PAUSED",
+        DownloadStatus::Completed => "DONE",
+        DownloadStatus::Failed => "FAILED",
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_speed(bps: u64) -> String {
+    format!("{}/s", format_bytes(bps))
+}
+
+fn format_eta(secs: Option<u64>) -> String {
+    let Some(s) = secs else {
+        return "--".to_string();
+    };
+    if s >= 3600 {
+        format!("{}h {}m", s / 3600, (s % 3600) / 60)
+    } else if s >= 60 {
+        format!("{}m {}s", s / 60, s % 60)
+    } else {
+        format!("{s}s")
+    }
+}

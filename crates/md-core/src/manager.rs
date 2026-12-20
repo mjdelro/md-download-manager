@@ -1,0 +1,674 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::{Datelike, Local, Utc};
+use reqwest::Client;
+use tokio::sync::watch;
+use tracing::{debug, warn};
+use url::Url;
+use uuid::Uuid;
+
+use crate::category::Category;
+use crate::db::{Database, DEFAULT_QUEUE_ID};
+use crate::engine::{infer_filename, run_download};
+use crate::error::{CoreError, Result};
+use crate::hls::{is_hls_url, run_hls_download};
+use crate::models::{
+    DownloadRecord, DownloadSnapshot, DownloadStatus, EngineConfig, QueueRecord, ScheduleRule,
+    VerificationStatus,
+};
+use crate::speed::SpeedLimiter;
+use crate::verify::{normalize_sha256, verify_downloaded_file};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedownloadMode {
+    Overwrite,
+    Rename,
+}
+
+#[derive(Debug, Clone)]
+pub struct AddDownloadRequest {
+    pub url: String,
+    pub save_dir: PathBuf,
+    pub filename: Option<String>,
+    pub queue_id: Option<String>,
+    pub max_connections: Option<u32>,
+    pub expected_sha256: Option<String>,
+    pub start_immediately: bool,
+}
+
+#[derive(Clone)]
+pub struct DownloadManager {
+    db: Database,
+    client: Client,
+    config: EngineConfig,
+    limiter: SpeedLimiter,
+    active_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    snapshots_tx: watch::Sender<Vec<DownloadSnapshot>>,
+    snapshots_map: Arc<Mutex<HashMap<String, DownloadSnapshot>>>,
+    queues_cache: Arc<Mutex<Vec<QueueRecord>>>,
+}
+
+impl DownloadManager {
+    pub fn new(db: Database, config: EngineConfig) -> Result<Self> {
+        let client = Client::builder()
+            .user_agent(&config.user_agent)
+            .tcp_nodelay(true)
+            .connect_timeout(Duration::from_secs(15))
+            .http2_adaptive_window(true)
+            .http2_initial_stream_window_size(2 * 1024 * 1024)
+            .http2_initial_connection_window_size(8 * 1024 * 1024)
+            .pool_max_idle_per_host(32)
+            .build()?;
+
+        db.recover_interrupted()?;
+
+        let initial_queues = db.list_queues()?;
+        let initial_snapshots: Vec<DownloadSnapshot> = db
+            .list_downloads()?
+            .into_iter()
+            .map(|r| record_to_snapshot(&db, r))
+            .collect();
+
+        let map: HashMap<String, DownloadSnapshot> = initial_snapshots
+            .iter()
+            .map(|s| (s.id.clone(), s.clone()))
+            .collect();
+
+        let (snapshots_tx, _) = watch::channel(initial_snapshots);
+
+        Ok(Self {
+            db,
+            client,
+            config,
+            limiter: SpeedLimiter::new(0),
+            active_cancels: Arc::new(Mutex::new(HashMap::new())),
+            snapshots_tx,
+            snapshots_map: Arc::new(Mutex::new(map)),
+            queues_cache: Arc::new(Mutex::new(initial_queues)),
+        })
+    }
+
+    pub fn set_speed_limit_bps(&self, limit_bps: Option<u64>) {
+        self.limiter.set_limit_bps(limit_bps.unwrap_or(0));
+    }
+
+    pub fn speed_limit_bps(&self) -> Option<u64> {
+        let v = self.limiter.limit_bps();
+        if v == 0 { None } else { Some(v) }
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<Vec<DownloadSnapshot>> {
+        self.snapshots_tx.subscribe()
+    }
+
+    pub fn database(&self) -> &Database {
+        &self.db
+    }
+
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    pub fn add_download(&self, req: AddDownloadRequest) -> Result<DownloadRecord> {
+        let parsed = Url::parse(&req.url)?;
+        let host = parsed.host_str().unwrap_or("unknown").to_lowercase();
+        let queue_id = req
+            .queue_id
+            .unwrap_or_else(|| DEFAULT_QUEUE_ID.to_string());
+        if self.db.get_queue(&queue_id)?.is_none() {
+            return Err(CoreError::QueueNotFound(queue_id));
+        }
+
+        let raw_filename = req
+            .filename
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| infer_filename(&req.url, None));
+        let category = Category::from_filename(&raw_filename);
+        let save_dir = category.save_dir_for(&req.save_dir);
+        let filename = resolve_unique_filename(&save_dir, &raw_filename);
+
+        let now = Utc::now();
+        let record = DownloadRecord {
+            id: Uuid::new_v4().to_string(),
+            url: req.url,
+            host,
+            filename,
+            save_dir,
+            category,
+            queue_id,
+            status: DownloadStatus::Queued,
+            total_bytes: None,
+            downloaded_bytes: 0,
+            supports_range: false,
+            etag: None,
+            last_modified: None,
+            max_connections: req
+                .max_connections
+                .unwrap_or(self.config.default_max_connections)
+                .max(1),
+            speed_limit_bps: None,
+            expected_sha256: req
+                .expected_sha256
+                .map(|s| normalize_sha256(&s))
+                .filter(|s| !s.is_empty()),
+            actual_sha256: None,
+            verification_status: VerificationStatus::None,
+            error_message: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.db.insert_download(&record)?;
+        self.publish_snapshot(record_to_snapshot(&self.db, record.clone()));
+
+        if req.start_immediately {
+            self.start_download(&record.id)?;
+        }
+        Ok(record)
+    }
+
+    pub fn start_download(&self, id: &str) -> Result<()> {
+        let record = self
+            .db
+            .get_download(id)?
+            .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+
+        if record.status == DownloadStatus::Completed {
+            return Ok(());
+        }
+
+        {
+            let active = self.active_cancels.lock().expect("active mutex poisoned");
+            if active.contains_key(id) {
+                return Ok(());
+            }
+        }
+
+        let existing_segments = self.db.load_segments(id)?;
+        let host_cap = self
+            .db
+            .get_host_limit(&record.host)?
+            .map(|l| l.effective_max_connections)
+            .unwrap_or(record.max_connections);
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        {
+            let mut active = self.active_cancels.lock().expect("active mutex poisoned");
+            active.insert(id.to_string(), cancel_tx);
+        }
+
+        let manager = self.clone();
+        let dl_id = id.to_string();
+        let client = self.client.clone();
+        let config = self.config.clone();
+        let limiter = self.limiter.clone();
+
+        tokio::spawn(async move {
+            let mgr_for_snap = manager.clone();
+
+            if is_hls_url(&record.url) {
+                let hls_res =
+                    run_hls_download(client, record, limiter, cancel_rx, move |snap| {
+                        mgr_for_snap.publish_snapshot(snap);
+                    })
+                    .await;
+
+                {
+                    let mut active = manager.active_cancels.lock().expect("active mutex poisoned");
+                    active.remove(&dl_id);
+                }
+
+                match hls_res {
+                    Ok(updated) => {
+                        let _ = manager.db.update_download(&updated);
+                        manager.publish_snapshot(record_to_snapshot(&manager.db, updated));
+                    }
+                    Err((err, updated)) => {
+                        if !matches!(err, CoreError::Paused) {
+                            warn!("HLS download {dl_id} ended with error: {err}");
+                        }
+                        let _ = manager.db.update_download(&updated);
+                        manager.publish_snapshot(record_to_snapshot(&manager.db, updated));
+                    }
+                }
+                let _ = manager.tick_scheduler();
+                return;
+            }
+
+            let mgr_for_ckpt = manager.clone();
+            let ckpt_id = record.id.clone();
+            let result = run_download(
+                client,
+                record,
+                existing_segments,
+                config.clone(),
+                host_cap,
+                limiter,
+                cancel_rx,
+                move |snap| {
+                    mgr_for_snap.publish_snapshot(snap);
+                },
+                move |dl_bytes, segs| {
+                    let db = mgr_for_ckpt.db.clone();
+                    let id = ckpt_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = db.update_progress(&id, dl_bytes, DownloadStatus::Downloading);
+                        let _ = db.checkpoint_segments(&id, &segs);
+                    });
+                },
+            )
+            .await;
+
+            {
+                let mut active = manager.active_cancels.lock().expect("active mutex poisoned");
+                active.remove(&dl_id);
+            }
+
+            match result {
+                Ok(out) => {
+                    if out.rate_limited_count > 0 {
+                        let _ = manager.db.record_host_backoff(
+                            &out.record.host,
+                            host_cap,
+                            config.host_limit_ttl,
+                        );
+                    }
+                    let _ = manager.db.update_download(&out.record);
+                    let _ = manager.db.replace_segments(&out.record.id, &out.segments);
+                    manager.publish_snapshot(record_to_snapshot(&manager.db, out.record));
+                }
+                Err((err, updated, segments)) => {
+                    if matches!(err, CoreError::RateLimited { .. }) {
+                        let _ = manager.db.record_host_backoff(
+                            &updated.host,
+                            host_cap,
+                            config.host_limit_ttl,
+                        );
+                    }
+                    if !matches!(err, CoreError::Paused) {
+                        warn!("download {dl_id} ended with error: {err}");
+                    }
+                    let _ = manager.db.update_download(&updated);
+                    let _ = manager.db.replace_segments(&updated.id, &segments);
+                    manager.publish_snapshot(record_to_snapshot(&manager.db, updated));
+                }
+            }
+
+            // Wake scheduler immediately to start next queued item.
+            let _ = manager.tick_scheduler();
+        });
+
+        Ok(())
+    }
+
+    pub fn pause_download(&self, id: &str) -> Result<()> {
+        let sender = {
+            let active = self.active_cancels.lock().expect("active mutex poisoned");
+            active.get(id).cloned()
+        };
+        if let Some(tx) = sender {
+            let _ = tx.send(true);
+            return Ok(());
+        }
+
+        if let Some(mut record) = self.db.get_download(id)? {
+            if record.status == DownloadStatus::Queued {
+                record.status = DownloadStatus::Paused;
+                self.db.update_download(&record)?;
+                self.publish_snapshot(record_to_snapshot(&self.db, record));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn resume_download(&self, id: &str) -> Result<()> {
+        if let Some(mut record) = self.db.get_download(id)? {
+            if record.status == DownloadStatus::Paused || record.status == DownloadStatus::Failed {
+                record.status = DownloadStatus::Queued;
+                record.error_message = None;
+                self.db.update_download(&record)?;
+                self.publish_snapshot(record_to_snapshot(&self.db, record));
+            }
+            self.start_download(id)?;
+        }
+        Ok(())
+    }
+
+    pub fn pause_all(&self) -> Result<()> {
+        for dl in self.db.list_downloads()? {
+            if matches!(
+                dl.status,
+                DownloadStatus::Queued | DownloadStatus::Probing | DownloadStatus::Downloading
+            ) {
+                let _ = self.pause_download(&dl.id);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn resume_all(&self) -> Result<()> {
+        for dl in self.db.list_downloads()? {
+            if matches!(dl.status, DownloadStatus::Paused | DownloadStatus::Queued) {
+                let _ = self.resume_download(&dl.id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-run integrity verification (file size, segment contiguity, SHA-256) in the background.
+    pub fn verify_download(&self, id: &str) -> Result<()> {
+        let mut record = self
+            .db
+            .get_download(id)?
+            .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+
+        record.verification_status = VerificationStatus::Verifying;
+        record.error_message = None;
+        self.db.update_download(&record)?;
+        self.publish_snapshot(record_to_snapshot(&self.db, record.clone()));
+
+        let segments = self.db.load_segments(id)?;
+        let mgr = self.clone();
+
+        tokio::spawn(async move {
+            let path = record.output_path();
+            let expected_total = record.total_bytes;
+            let expected_sha = record.expected_sha256.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                verify_downloaded_file(&path, expected_total, expected_sha.as_deref(), &segments)
+            })
+            .await;
+
+            match res {
+                Ok(Ok(report)) => {
+                    record.actual_sha256 = Some(report.sha256.clone());
+                    if !report.size_ok {
+                        record.verification_status = VerificationStatus::Failed;
+                        record.error_message = Some(format!(
+                            "size mismatch: expected {:?} bytes, got {} bytes",
+                            record.total_bytes, report.file_size
+                        ));
+                    } else if !report.segments_ok {
+                        record.verification_status = VerificationStatus::Failed;
+                        record.error_message = Some("segment integrity check failed".to_string());
+                    } else if report.checksum_ok == Some(false) {
+                        record.verification_status = VerificationStatus::Failed;
+                        record.error_message = Some(format!(
+                            "SHA-256 mismatch (got {})",
+                            &report.sha256[..report.sha256.len().min(16)]
+                        ));
+                    } else if report.checksum_ok == Some(true) {
+                        record.verification_status = VerificationStatus::ChecksumVerified;
+                    } else {
+                        record.verification_status = VerificationStatus::Verified;
+                    }
+                }
+                Ok(Err(e)) => {
+                    record.verification_status = VerificationStatus::Failed;
+                    record.error_message = Some(format!("verification error: {e}"));
+                }
+                Err(e) => {
+                    record.verification_status = VerificationStatus::Failed;
+                    record.error_message = Some(format!("verification task failed: {e}"));
+                }
+            }
+
+            let _ = mgr.db.update_download(&record);
+            mgr.publish_snapshot(record_to_snapshot(&mgr.db, record));
+        });
+
+        Ok(())
+    }
+
+    pub fn remove_download(&self, id: &str, delete_file: bool) -> Result<()> {
+        let _ = self.pause_download(id);
+        let record = self.db.get_download(id)?;
+        self.db.delete_download(id)?;
+        if delete_file {
+            if let Some(r) = record {
+                let path = r.output_path();
+                if path.exists() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        {
+            let mut map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
+            map.remove(id);
+            let list: Vec<DownloadSnapshot> = map.values().cloned().collect();
+            let _ = self.snapshots_tx.send(list);
+        }
+        Ok(())
+    }
+
+    /// Remove all completed downloads from history WITHOUT deleting any files on disk.
+    pub fn clear_completed(&self) -> Result<usize> {
+        let removed = self.db.delete_completed_records()?;
+        {
+            let mut map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
+            map.retain(|_, s| s.status != DownloadStatus::Completed);
+            let list: Vec<DownloadSnapshot> = map.values().cloned().collect();
+            let _ = self.snapshots_tx.send(list);
+        }
+        Ok(removed)
+    }
+
+    /// Update an expired/signed URL while preserving existing segments and partial file on disk.
+    pub fn refresh_url(&self, id: &str, new_url: &str) -> Result<()> {
+        let parsed = Url::parse(new_url.trim())?;
+        let host = parsed.host_str().unwrap_or("unknown").to_lowercase();
+        let _ = self.pause_download(id);
+        let mut record = self
+            .db
+            .get_download(id)?
+            .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+        record.url = new_url.trim().to_string();
+        record.host = host;
+        record.error_message = None;
+        record.status = DownloadStatus::Queued;
+        self.db.update_download(&record)?;
+        self.publish_snapshot(record_to_snapshot(&self.db, record));
+        self.start_download(id)?;
+        Ok(())
+    }
+
+    /// Reset progress & segments and re-download the same URL from scratch.
+    /// Defaults to `RedownloadMode::Rename` to avoid accidental overwrites.
+    pub fn redownload(&self, id: &str) -> Result<()> {
+        self.redownload_with_mode(id, RedownloadMode::Rename)
+    }
+
+    pub fn redownload_with_mode(&self, id: &str, mode: RedownloadMode) -> Result<()> {
+        let _ = self.pause_download(id);
+        let mut record = self
+            .db
+            .get_download(id)?
+            .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+
+        match mode {
+            RedownloadMode::Overwrite => {
+                let path = record.output_path();
+                if path.exists() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            RedownloadMode::Rename => {
+                record.filename = resolve_unique_filename(&record.save_dir, &record.filename);
+            }
+        }
+
+        record.downloaded_bytes = 0;
+        record.total_bytes = None;
+        record.etag = None;
+        record.last_modified = None;
+        record.actual_sha256 = None;
+        record.verification_status = VerificationStatus::None;
+        record.error_message = None;
+        record.status = DownloadStatus::Queued;
+        self.db.replace_segments(id, &[])?;
+        self.db.update_download(&record)?;
+        self.publish_snapshot(record_to_snapshot(&self.db, record));
+        self.start_download(id)?;
+        Ok(())
+    }
+
+    pub fn upsert_queue(&self, queue: &QueueRecord) -> Result<()> {
+        self.db.upsert_queue(queue)?;
+        if let Ok(fresh) = self.db.list_queues() {
+            *self.queues_cache.lock().expect("queues mutex poisoned") = fresh;
+        }
+        Ok(())
+    }
+
+    pub fn list_queues(&self) -> Result<Vec<QueueRecord>> {
+        Ok(self.queues_cache.lock().expect("queues mutex poisoned").clone())
+    }
+
+    pub fn create_queue(&self, name: &str, max_concurrent: u32, schedule: ScheduleRule) -> Result<QueueRecord> {
+        let q = QueueRecord {
+            id: Uuid::new_v4().to_string(),
+            name: name.to_string(),
+            max_concurrent: max_concurrent.max(1),
+            speed_limit_bps: None,
+            schedule,
+            enabled: true,
+        };
+        self.upsert_queue(&q)?;
+        Ok(q)
+    }
+
+    /// Evaluate queue schedules and concurrency limits, starting or pausing downloads accordingly.
+    pub fn tick_scheduler(&self) -> Result<()> {
+        let now_local = Local::now();
+        let weekday = now_local.weekday();
+        let time = now_local.time();
+
+        let queues = self.db.list_queues()?;
+        let downloads = self.db.list_downloads()?;
+
+        for queue in queues {
+            let active_in_queue: Vec<&DownloadRecord> = downloads
+                .iter()
+                .filter(|d| {
+                    d.queue_id == queue.id
+                        && matches!(d.status, DownloadStatus::Probing | DownloadStatus::Downloading)
+                })
+                .collect();
+
+            let within_window = queue.enabled && queue.schedule.is_active_at(weekday, time);
+            if !within_window {
+                for dl in active_in_queue {
+                    debug!("scheduler pausing {} (queue '{}' outside window)", dl.id, queue.name);
+                    let _ = self.pause_download(&dl.id);
+                }
+                continue;
+            }
+
+            let mut running_count = active_in_queue.len() as u32;
+            if running_count >= queue.max_concurrent {
+                continue;
+            }
+
+            for dl in downloads
+                .iter()
+                .filter(|d| d.queue_id == queue.id && d.status == DownloadStatus::Queued)
+            {
+                if running_count >= queue.max_concurrent {
+                    break;
+                }
+                debug!("scheduler starting {} in queue '{}'", dl.id, queue.name);
+                if self.start_download(&dl.id).is_ok() {
+                    running_count += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Start a background task that evaluates queue schedules periodically.
+    pub fn spawn_scheduler_loop(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(interval);
+            loop {
+                tick.tick().await;
+                let _ = mgr.tick_scheduler();
+            }
+        })
+    }
+
+    pub fn list_snapshots(&self) -> Vec<DownloadSnapshot> {
+        let map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
+        map.values().cloned().collect()
+    }
+
+    fn publish_snapshot(&self, snap: DownloadSnapshot) {
+        let list = {
+            let mut map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
+            map.insert(snap.id.clone(), snap);
+            map.values().cloned().collect::<Vec<_>>()
+        };
+        let _ = self.snapshots_tx.send(list);
+    }
+}
+
+fn resolve_unique_filename(save_dir: &std::path::Path, filename: &str) -> String {
+    let candidate = save_dir.join(filename);
+    if !candidate.exists() {
+        return filename.to_string();
+    }
+    let path = std::path::Path::new(filename);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(filename);
+    let ext = path.extension().and_then(|e| e.to_str());
+
+    for n in 1..1000u32 {
+        let alt = match ext {
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
+        };
+        if !save_dir.join(&alt).exists() {
+            return alt;
+        }
+    }
+    filename.to_string()
+}
+
+fn record_to_snapshot(db: &Database, r: DownloadRecord) -> DownloadSnapshot {
+    let segments = db
+        .load_segments(&r.id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| crate::models::SegmentSnapshot {
+            id: s.id,
+            start_byte: s.start_byte,
+            cursor_byte: s.cursor_byte,
+            end_byte: s.end_byte,
+            speed_bps: 0,
+            state: s.state,
+        })
+        .collect();
+
+    DownloadSnapshot {
+        id: r.id,
+        filename: r.filename,
+        save_dir: r.save_dir,
+        category: r.category,
+        url: r.url,
+        queue_id: r.queue_id,
+        status: r.status,
+        total_bytes: r.total_bytes,
+        downloaded_bytes: r.downloaded_bytes,
+        speed_bps: 0,
+        active_connections: 0,
+        supports_range: r.supports_range,
+        expected_sha256: r.expected_sha256,
+        actual_sha256: r.actual_sha256,
+        verification_status: r.verification_status,
+        error_message: r.error_message,
+        created_at: r.created_at,
+        segments,
+    }
+}

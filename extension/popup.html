@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MD Download Manager</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <div class="badge">MD</div>
+      <div>
+        <div class="title">MD Download Manager</div>
+        <div id="status-text" class="status offline">Checking connection…</div>
+      </div>
+    </div>
+    <button id="refresh-btn" class="icon-btn" title="Refresh">↻</button>
+  </header>
+
+  <section class="card">
+    <form id="add-form" class="add-form">
+      <input
+        id="url-input"
+        type="url"
+        placeholder="https://example.com/file.iso"
+        required
+      />
+      <div class="form-row">
+        <input
+          id="conn-input"
+          type="number"
+          min="1"
+          max="32"
+          value="8"
+          title="Max connections"
+        />
+        <button id="add-btn" type="submit" class="primary-btn" style="flex: 1;">Add Download</button>
+      </div>
+      <div id="form-msg" class="form-msg"></div>
+    </form>
+  </section>
+
+  <section class="settings-row">
+    <label class="toggle">
+      <input id="auto-intercept" type="checkbox" />
+      <span>Auto-intercept browser downloads</span>
+    </label>
+    <label class="toggle" style="margin-top: 6px;">
+      <input id="show-overlay" type="checkbox" />
+      <span>Show download button on media</span>
+    </label>
+  </section>
+
+  <section id="sniffed-section" class="downloads-section" style="display: none; margin-bottom: 10px;">
+    <div class="section-label">MEDIA ON THIS PAGE</div>
+    <div id="sniffed-list" class="downloads-list"></div>
+  </section>
+
+  <section class="downloads-section">
+    <div class="section-label">RECENT TRANSFERS</div>
+    <div id="downloads-list" class="downloads-list">
+      <div class="empty">No downloads yet.</div>
+    </div>
+  </section>
+
+  <script src="popup.js"></script>
+</body>
+</html>

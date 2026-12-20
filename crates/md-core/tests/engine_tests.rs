@@ -1,0 +1,556 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{NaiveTime, Weekday};
+use md_core::{
+    AddDownloadRequest, Database, DownloadManager, DownloadStatus, EngineConfig, ScheduleRule,
+    VerificationStatus,
+};
+use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+/// Spawn a minimal HTTP/1.1 test server serving deterministic payload bytes.
+async fn spawn_test_server(
+    payload: Arc<Vec<u8>>,
+    support_range: bool,
+    throttle_ms_per_chunk: u64,
+    rate_limit_after_conns: Option<usize>,
+) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let max_seen = Arc::new(AtomicUsize::new(0));
+    let max_seen_clone = Arc::clone(&max_seen);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let payload = Arc::clone(&payload);
+            let active = Arc::clone(&active_conns);
+            let max_seen = Arc::clone(&max_seen_clone);
+
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let mut lines = req.lines();
+                let request_line = lines.next().unwrap_or("");
+                let is_head = request_line.starts_with("HEAD ");
+
+                let mut range_header: Option<String> = None;
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("range") {
+                            range_header = Some(v.trim().to_string());
+                        }
+                    }
+                }
+
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_seen.fetch_max(cur, Ordering::SeqCst);
+
+                if let Some(limit) = rate_limit_after_conns {
+                    if cur > limit {
+                        let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        return;
+                    }
+                }
+
+                let total = payload.len();
+                let (status, start, end) = if support_range {
+                    if let Some(r) = range_header {
+                        let spec = r.strip_prefix("bytes=").unwrap_or("");
+                        let (s, e) = spec.split_once('-').unwrap_or(("0", ""));
+                        let start = s.parse::<usize>().unwrap_or(0);
+                        let end = if e.is_empty() {
+                            total.saturating_sub(1)
+                        } else {
+                            e.parse::<usize>().unwrap_or(total.saturating_sub(1)).min(total.saturating_sub(1))
+                        };
+                        ("206 Partial Content", start, end)
+                    } else {
+                        ("200 OK", 0, total.saturating_sub(1))
+                    }
+                } else {
+                    ("200 OK", 0, total.saturating_sub(1))
+                };
+
+                let len = if total == 0 { 0 } else { end - start + 1 };
+                let mut headers = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {len}\r\nETag: \"test-etag-v1\"\r\nConnection: close\r\n"
+                );
+                if support_range {
+                    headers.push_str("Accept-Ranges: bytes\r\n");
+                    if status.starts_with("206") {
+                        headers.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+                    }
+                }
+                headers.push_str("\r\n");
+                if socket.write_all(headers.as_bytes()).await.is_err() {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
+
+                if !is_head && len > 0 {
+                    let chunk_size = 64 * 1024;
+                    let mut pos = start;
+                    while pos <= end {
+                        let chunk_end = (pos + chunk_size).min(end + 1);
+                        if socket.write_all(&payload[pos..chunk_end]).await.is_err() {
+                            break;
+                        }
+                        pos = chunk_end;
+                        if throttle_ms_per_chunk > 0 {
+                            tokio::time::sleep(Duration::from_millis(throttle_ms_per_chunk)).await;
+                        }
+                    }
+                }
+
+                active.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+
+    (format!("http://{addr}/test.bin"), max_seen)
+}
+
+fn make_payload(size: usize) -> Vec<u8> {
+    (0..size).map(|i| ((i * 31 + 17) % 251) as u8).collect()
+}
+
+#[tokio::test]
+async fn adaptive_segmented_download_matches_payload() {
+    let payload = Arc::new(make_payload(2 * 1024 * 1024));
+    let (url, _max_seen) = spawn_test_server(Arc::clone(&payload), true, 15, None).await;
+
+    let tmp = tempdir().unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let config = EngineConfig {
+        default_max_connections: 4,
+        min_file_size_to_split: 256 * 1024,
+        min_split_size: 128 * 1024,
+        two_conn_threshold: 1024 * 1024,
+        ramp_eval_interval: Duration::from_millis(120),
+        marginal_gain_threshold: 0.05,
+        snapshot_interval: Duration::from_millis(50),
+        ..Default::default()
+    };
+    let mgr = DownloadManager::new(db, config).unwrap();
+    let rec = mgr
+        .add_download(AddDownloadRequest {
+            url,
+            save_dir: tmp.path().to_path_buf(),
+            filename: Some("out.bin".to_string()),
+            queue_id: None,
+            max_connections: Some(4),
+            expected_sha256: None,
+            start_immediately: true,
+        })
+        .unwrap();
+
+    let mut rx = mgr.subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(s) = rx.borrow().iter().find(|d| d.id == rec.id) {
+            if s.status == DownloadStatus::Completed {
+                break;
+            }
+            if s.status == DownloadStatus::Failed {
+                panic!("download failed: {:?}", s.error_message);
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "download timed out");
+        let _ = rx.changed().await;
+    }
+
+    let bytes = std::fs::read(tmp.path().join("out.bin")).unwrap();
+    assert_eq!(bytes.len(), payload.len());
+    assert_eq!(bytes, *payload);
+
+    let segs = mgr.database().load_segments(&rec.id).unwrap();
+    assert!(segs.len() >= 2, "expected multiple segments, got {}", segs.len());
+}
+
+#[tokio::test]
+async fn single_connection_fallback_without_range() {
+    let payload = Arc::new(make_payload(512 * 1024));
+    let (url, _max_seen) = spawn_test_server(Arc::clone(&payload), false, 0, None).await;
+
+    let tmp = tempdir().unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let mgr = DownloadManager::new(db, EngineConfig::default()).unwrap();
+    let rec = mgr
+        .add_download(AddDownloadRequest {
+            url,
+            save_dir: tmp.path().to_path_buf(),
+            filename: Some("norange.bin".to_string()),
+            queue_id: None,
+            max_connections: Some(4),
+            expected_sha256: None,
+            start_immediately: true,
+        })
+        .unwrap();
+
+    let mut rx = mgr.subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(s) = rx.borrow().iter().find(|d| d.id == rec.id) {
+            if s.status == DownloadStatus::Completed {
+                break;
+            }
+            if s.status == DownloadStatus::Failed {
+                panic!("download failed: {:?}", s.error_message);
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "download timed out");
+        let _ = rx.changed().await;
+    }
+
+    let bytes = std::fs::read(tmp.path().join("norange.bin")).unwrap();
+    assert_eq!(bytes, *payload);
+}
+
+#[test]
+fn schedule_rule_handles_overnight_windows() {
+    let rule = ScheduleRule {
+        enabled: true,
+        start_time: Some(NaiveTime::from_hms_opt(23, 0, 0).unwrap()),
+        stop_time: Some(NaiveTime::from_hms_opt(6, 0, 0).unwrap()),
+        days: vec![Weekday::Mon, Weekday::Tue],
+    };
+
+    assert!(rule.is_active_at(Weekday::Mon, NaiveTime::from_hms_opt(23, 30, 0).unwrap()));
+    assert!(rule.is_active_at(Weekday::Tue, NaiveTime::from_hms_opt(5, 59, 0).unwrap()));
+    assert!(!rule.is_active_at(Weekday::Mon, NaiveTime::from_hms_opt(12, 0, 0).unwrap()));
+    assert!(!rule.is_active_at(Weekday::Wed, NaiveTime::from_hms_opt(23, 30, 0).unwrap()));
+}
+
+#[tokio::test]
+async fn pause_and_resume_preserves_progress_and_completes() {
+    let payload = Arc::new(make_payload(2 * 1024 * 1024));
+    let (url, _max_seen) = spawn_test_server(Arc::clone(&payload), true, 40, None).await;
+
+    let tmp = tempdir().unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let config = EngineConfig {
+        default_max_connections: 4,
+        min_file_size_to_split: 256 * 1024,
+        min_split_size: 128 * 1024,
+        two_conn_threshold: 1024 * 1024,
+        ramp_eval_interval: Duration::from_millis(100),
+        marginal_gain_threshold: 0.05,
+        snapshot_interval: Duration::from_millis(40),
+        ..Default::default()
+    };
+    let mgr = DownloadManager::new(db, config).unwrap();
+    let rec = mgr
+        .add_download(AddDownloadRequest {
+            url,
+            save_dir: tmp.path().to_path_buf(),
+            filename: Some("paused.bin".to_string()),
+            queue_id: None,
+            max_connections: Some(2),
+            expected_sha256: None,
+            start_immediately: true,
+        })
+        .unwrap();
+
+    // Wait until some bytes have been downloaded, then pause.
+    let mut rx = mgr.subscribe();
+    let pause_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(s) = rx.borrow().iter().find(|d| d.id == rec.id) {
+            if s.downloaded_bytes >= 128 * 1024 && s.status == DownloadStatus::Downloading {
+                break;
+            }
+        }
+        assert!(tokio::time::Instant::now() < pause_deadline, "never made progress before pause");
+        let _ = rx.changed().await;
+    }
+
+    mgr.pause_download(&rec.id).unwrap();
+
+    let paused_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let bytes_when_paused;
+    loop {
+        if let Some(s) = rx.borrow().iter().find(|d| d.id == rec.id) {
+            if s.status == DownloadStatus::Paused {
+                bytes_when_paused = s.downloaded_bytes;
+                break;
+            }
+        }
+        assert!(tokio::time::Instant::now() < paused_deadline, "download did not pause in time");
+        let _ = rx.changed().await;
+    }
+
+    assert!(bytes_when_paused > 0, "expected partial progress before pause");
+    assert!(
+        bytes_when_paused < payload.len() as u64,
+        "download finished before pause could take effect ({bytes_when_paused} / {})",
+        payload.len()
+    );
+
+    let persisted = mgr.database().get_download(&rec.id).unwrap().unwrap();
+    assert_eq!(persisted.status, DownloadStatus::Paused);
+    assert!(persisted.downloaded_bytes > 0);
+
+    let segs_paused = mgr.database().load_segments(&rec.id).unwrap();
+    assert!(!segs_paused.is_empty(), "expected persisted segments when paused");
+
+    // Resume and verify full byte-for-byte completion.
+    mgr.resume_download(&rec.id).unwrap();
+
+    let done_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(s) = rx.borrow().iter().find(|d| d.id == rec.id) {
+            if s.status == DownloadStatus::Completed {
+                break;
+            }
+            if s.status == DownloadStatus::Failed {
+                panic!("download failed after resume: {:?}", s.error_message);
+            }
+        }
+        assert!(tokio::time::Instant::now() < done_deadline, "download timed out after resume");
+        let _ = rx.changed().await;
+    }
+
+    let bytes = std::fs::read(tmp.path().join("paused.bin")).unwrap();
+    assert_eq!(bytes.len(), payload.len());
+    assert_eq!(bytes, *payload);
+}
+
+#[tokio::test]
+async fn rate_limit_429_backs_off_and_records_host_cap() {
+    let payload = Arc::new(make_payload(2 * 1024 * 1024));
+    // Allow only 1 concurrent connection; any 2nd simultaneous connection gets 429.
+    let (url, max_seen) = spawn_test_server(Arc::clone(&payload), true, 25, Some(1)).await;
+
+    let tmp = tempdir().unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let config = EngineConfig {
+        default_max_connections: 4,
+        min_file_size_to_split: 256 * 1024,
+        min_split_size: 128 * 1024,
+        two_conn_threshold: 1024 * 1024,
+        ramp_eval_interval: Duration::from_millis(100),
+        marginal_gain_threshold: 0.05,
+        snapshot_interval: Duration::from_millis(40),
+        ..Default::default()
+    };
+    let mgr = DownloadManager::new(db, config).unwrap();
+    let rec = mgr
+        .add_download(AddDownloadRequest {
+            url,
+            save_dir: tmp.path().to_path_buf(),
+            filename: Some("ratelimited.bin".to_string()),
+            queue_id: None,
+            max_connections: Some(4),
+            expected_sha256: None,
+            start_immediately: true,
+        })
+        .unwrap();
+
+    let mut rx = mgr.subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(s) = rx.borrow().iter().find(|d| d.id == rec.id) {
+            if s.status == DownloadStatus::Completed {
+                break;
+            }
+            if s.status == DownloadStatus::Failed {
+                panic!("download should recover from 429, failed with: {:?}", s.error_message);
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "rate-limited download timed out");
+        let _ = rx.changed().await;
+    }
+
+    assert!(
+        max_seen.load(Ordering::SeqCst) >= 2,
+        "test server should have seen a 2nd connection to trigger 429"
+    );
+
+    // Output must still be complete and intact.
+    let bytes = std::fs::read(tmp.path().join("ratelimited.bin")).unwrap();
+    assert_eq!(bytes.len(), payload.len());
+    assert_eq!(bytes, *payload);
+
+    // Host cap must be persisted as halved (4 -> 2).
+    let host_limit = mgr
+        .database()
+        .get_host_limit("127.0.0.1")
+        .unwrap()
+        .expect("expected host limit to be recorded after 429");
+    assert_eq!(host_limit.effective_max_connections, 2);
+}
+
+#[tokio::test]
+async fn verification_checks_sha256_match_and_mismatch() {
+    let payload = Arc::new(make_payload(512 * 1024));
+    let (url, _max_seen) = spawn_test_server(Arc::clone(&payload), true, 0, None).await;
+
+    let tmp = tempdir().unwrap();
+    let expected_path = tmp.path().join("expected.bin");
+    std::fs::write(&expected_path, &*payload).unwrap();
+    let (_, expected_hex) = md_core::compute_file_sha256(&expected_path).unwrap();
+
+    // 1. Matching SHA-256 -> ChecksumVerified
+    let db = Database::open_in_memory().unwrap();
+    let mgr = DownloadManager::new(db, EngineConfig::default()).unwrap();
+    let ok_rec = mgr
+        .add_download(AddDownloadRequest {
+            url: url.clone(),
+            save_dir: tmp.path().to_path_buf(),
+            filename: Some("ok.bin".to_string()),
+            queue_id: None,
+            max_connections: Some(2),
+            expected_sha256: Some(format!("sha256:{}", expected_hex.to_uppercase())),
+            start_immediately: true,
+        })
+        .unwrap();
+
+    let mut rx = mgr.subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(s) = rx.borrow().iter().find(|d| d.id == ok_rec.id) {
+            if s.status == DownloadStatus::Completed
+                && s.verification_status != VerificationStatus::None
+                && s.verification_status != VerificationStatus::Verifying
+            {
+                assert_eq!(s.verification_status, VerificationStatus::ChecksumVerified);
+                assert_eq!(s.actual_sha256.as_deref(), Some(expected_hex.as_str()));
+                break;
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "ok verify timed out");
+        let _ = rx.changed().await;
+    }
+
+    // 2. Mismatched SHA-256 -> VerificationStatus::Failed
+    let bad_rec = mgr
+        .add_download(AddDownloadRequest {
+            url,
+            save_dir: tmp.path().to_path_buf(),
+            filename: Some("bad.bin".to_string()),
+            queue_id: None,
+            max_connections: Some(2),
+            expected_sha256: Some("0".repeat(64)),
+            start_immediately: true,
+        })
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(s) = rx.borrow().iter().find(|d| d.id == bad_rec.id) {
+            if s.status == DownloadStatus::Completed
+                && s.verification_status != VerificationStatus::None
+                && s.verification_status != VerificationStatus::Verifying
+            {
+                assert_eq!(s.verification_status, VerificationStatus::Failed);
+                assert!(s.error_message.as_deref().unwrap_or("").contains("mismatch"));
+                break;
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "bad verify timed out");
+        let _ = rx.changed().await;
+    }
+}
+
+#[tokio::test]
+async fn loopback_api_ping_and_add_download() {
+    let payload = Arc::new(make_payload(64 * 1024));
+    let (dl_url, _max_seen) = spawn_test_server(Arc::clone(&payload), true, 0, None).await;
+
+    let tmp = tempdir().unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let mgr = DownloadManager::new(db, EngineConfig::default()).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = listener.local_addr().unwrap();
+    let router = md_core::build_router(mgr.clone(), tmp.path().to_path_buf());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+    let ping_text = client
+        .get(format!("http://{api_addr}/ping"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let ping: serde_json::Value = serde_json::from_str(&ping_text).unwrap();
+    assert_eq!(ping["ok"], true);
+    assert_eq!(ping["app"], "md-download-manager");
+
+    let add_body = serde_json::json!({
+        "url": dl_url,
+        "filename": "from_ext.bin",
+        "start_immediately": true
+    })
+    .to_string();
+    let add_resp = client
+        .post(format!("http://{api_addr}/add"))
+        .header("content-type", "application/json")
+        .body(add_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_resp.status(), reqwest::StatusCode::CREATED);
+    let created_text = add_resp.text().await.unwrap();
+    let created: serde_json::Value = serde_json::from_str(&created_text).unwrap();
+    let id = created["id"].as_str().unwrap().to_string();
+
+    let mut rx = mgr.subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(s) = rx.borrow().iter().find(|d| d.id == id) {
+            if s.status == DownloadStatus::Completed {
+                break;
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "api download timed out");
+        let _ = rx.changed().await;
+    }
+
+    let bytes = std::fs::read(tmp.path().join("from_ext.bin")).unwrap();
+    assert_eq!(bytes, *payload);
+}
+
+#[test]
+fn category_detection_and_batch_range_expansion() {
+    use md_core::{expand_batch_urls, Category};
+
+    assert_eq!(Category::from_filename("archive.zip"), Category::Compressed);
+    assert_eq!(Category::from_filename("track.wav"), Category::Music);
+    assert_eq!(Category::from_filename("movie.mp4"), Category::Video);
+    assert_eq!(Category::from_filename("ubuntu.iso"), Category::Programs);
+    assert_eq!(Category::from_filename("report.pdf"), Category::Documents);
+    assert_eq!(Category::from_filename("blob.bin"), Category::General);
+
+    let expanded = expand_batch_urls(
+        "https://example.com/part[01-03].zip\nhttps://example.com/single.wav\nnot-a-url",
+    );
+    assert_eq!(
+        expanded,
+        vec![
+            "https://example.com/part01.zip",
+            "https://example.com/part02.zip",
+            "https://example.com/part03.zip",
+            "https://example.com/single.wav",
+        ]
+    );
+}

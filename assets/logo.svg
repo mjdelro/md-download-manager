@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- Soft rounded forest-green icon tile -->
+  <rect x="24" y="24" width="464" height="464" rx="96" fill="#145A2B"/>
+
+  <!-- Minimal open-box base (left + right vertical faces, symmetrical) -->
+  <!-- Left face -->
+  <polygon points="112,238 256,316 256,432 112,354" fill="#FFFFFF" fill-opacity="0.86"/>
+  <!-- Right face (full crisp white) -->
+  <polygon points="256,316 400,238 400,354 256,432" fill="#FFFFFF"/>
+
+  <!-- Open box top rim (simple clean inner hollow, NO messy flaps) -->
+  <polygon points="256,162 400,238 256,316 112,238" fill="#0D3D1D"/>
+
+  <!-- Bold, simple downward arrow centered and entering the top opening -->
+  <g transform="translate(256, 0)">
+    <rect x="-24" y="84" width="48" height="106" rx="8" fill="#FFFFFF"/>
+    <polygon points="-62,172 62,172 0,248" fill="#FFFFFF"/>
+  </g>
+
+  <!-- Crisp geometric MD monogram skewed cleanly onto the right face -->
+  <g transform="translate(274, 326) skewY(-28.4) scale(0.92, 1.0)">
+    <text x="60" y="64"
+          text-anchor="middle"
+          font-family="DejaVu Sans, Liberation Sans, Arial, Helvetica, sans-serif"
+          font-weight="900"
+          font-size="76"
+          letter-spacing="-3"
+          fill="#145A2B">MD</text>
+  </g>
+</svg>

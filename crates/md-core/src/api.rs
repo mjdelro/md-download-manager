@@ -1,0 +1,225 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tower_http::cors::{Any, CorsLayer};
+use tracing::{info, warn};
+
+use crate::manager::{AddDownloadRequest, DownloadManager};
+use crate::models::DownloadStatus;
+
+pub const DEFAULT_API_PORT: u16 = 15151;
+
+#[derive(Clone)]
+struct ApiState {
+    manager: DownloadManager,
+    default_save_dir: PathBuf,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PingResponse {
+    pub app: &'static str,
+    pub version: &'static str,
+    pub ok: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ApiAddRequest {
+    pub url: String,
+    pub filename: Option<String>,
+    pub save_dir: Option<PathBuf>,
+    pub queue_id: Option<String>,
+    pub max_connections: Option<u32>,
+    pub expected_sha256: Option<String>,
+    #[serde(default = "default_true")]
+    pub start_immediately: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize)]
+struct ErrorBody {
+    error: String,
+}
+
+pub fn build_router(manager: DownloadManager, default_save_dir: PathBuf) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    let state = ApiState {
+        manager,
+        default_save_dir,
+    };
+
+    Router::new()
+        .route("/ping", get(handle_ping))
+        .route("/downloads", get(handle_list_downloads))
+        .route("/downloads/clear-completed", post(handle_clear_completed))
+        .route("/add", post(handle_add))
+        .route("/downloads/{id}/pause", post(handle_pause))
+        .route("/downloads/{id}/resume", post(handle_resume))
+        .route("/downloads/{id}/verify", post(handle_verify))
+        .route("/downloads/{id}", delete(handle_remove))
+        .layer(cors)
+        .with_state(state)
+}
+
+/// Bind and serve the loopback browser extension API on `127.0.0.1:<port>`.
+pub async fn serve_loopback(
+    manager: DownloadManager,
+    default_save_dir: PathBuf,
+    port: u16,
+) -> std::io::Result<()> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = TcpListener::bind(addr).await?;
+    info!("browser extension API listening on http://{addr}");
+    let router = build_router(manager, default_save_dir);
+    axum::serve(listener, router).await
+}
+
+/// Spawn the loopback API on a background task, logging instead of crashing if the port is busy.
+pub fn spawn_loopback(
+    manager: DownloadManager,
+    default_save_dir: PathBuf,
+    port: u16,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if let Err(err) = serve_loopback(manager, default_save_dir, port).await {
+            warn!("browser extension API stopped on 127.0.0.1:{port}: {err}");
+        }
+    })
+}
+
+async fn handle_ping() -> Json<PingResponse> {
+    Json(PingResponse {
+        app: "md-download-manager",
+        version: env!("CARGO_PKG_VERSION"),
+        ok: true,
+    })
+}
+
+async fn handle_list_downloads(State(state): State<ApiState>) -> impl IntoResponse {
+    Json(state.manager.list_snapshots())
+}
+
+async fn handle_clear_completed(State(state): State<ApiState>) -> impl IntoResponse {
+    match state.manager.clear_completed() {
+        Ok(removed) => (StatusCode::OK, Json(serde_json::json!({ "removed": removed }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                error: e.to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_add(
+    State(state): State<ApiState>,
+    Json(req): Json<ApiAddRequest>,
+) -> impl IntoResponse {
+    let add_req = AddDownloadRequest {
+        url: req.url,
+        save_dir: req.save_dir.unwrap_or_else(|| state.default_save_dir.clone()),
+        filename: req.filename,
+        queue_id: req.queue_id,
+        max_connections: req.max_connections,
+        expected_sha256: req.expected_sha256,
+        start_immediately: req.start_immediately,
+    };
+
+    match state.manager.add_download(add_req) {
+        Ok(rec) => (StatusCode::CREATED, Json(rec)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: e.to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_pause(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.manager.pause_download(&id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: e.to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_resume(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.manager.resume_download(&id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: e.to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_verify(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.manager.verify_download(&id) {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: e.to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_remove(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    // Only stop active transfer and delete DB row (keep file on disk by default).
+    if let Ok(Some(rec)) = state.manager.database().get_download(&id) {
+        if matches!(
+            rec.status,
+            DownloadStatus::Probing | DownloadStatus::Downloading
+        ) {
+            let _ = state.manager.pause_download(&id);
+        }
+    }
+    match state.manager.remove_download(&id, false) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: e.to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}

@@ -1,0 +1,1306 @@
+use std::fs::{File, OpenOptions};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use reqwest::header::{
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE,
+    LAST_MODIFIED, RANGE, RETRY_AFTER,
+};
+use reqwest::{Client, StatusCode};
+use tokio::sync::{watch, mpsc};
+use tracing::{debug, warn};
+use url::Url;
+
+use crate::error::{CoreError, Result};
+use crate::models::{
+    DownloadRecord, DownloadSnapshot, DownloadStatus, EngineConfig, SegmentRecord, SegmentSnapshot,
+    SegmentState,
+};
+use crate::speed::SpeedLimiter;
+
+#[derive(Debug, Clone)]
+pub struct ProbeResult {
+    pub total_bytes: Option<u64>,
+    pub supports_range: bool,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub suggested_filename: Option<String>,
+    pub final_url: String,
+}
+
+const STATE_PENDING: u8 = 0;
+const STATE_ACTIVE: u8 = 1;
+const STATE_COMPLETED: u8 = 2;
+const STATE_FAILED: u8 = 3;
+
+fn encode_state(s: SegmentState) -> u8 {
+    match s {
+        SegmentState::Pending => STATE_PENDING,
+        SegmentState::Active => STATE_ACTIVE,
+        SegmentState::Completed => STATE_COMPLETED,
+        SegmentState::Failed => STATE_FAILED,
+    }
+}
+
+fn decode_state(v: u8) -> SegmentState {
+    match v {
+        STATE_ACTIVE => SegmentState::Active,
+        STATE_COMPLETED => SegmentState::Completed,
+        STATE_FAILED => SegmentState::Failed,
+        _ => SegmentState::Pending,
+    }
+}
+
+struct LiveSegment {
+    id: i64,
+    start: u64,
+    cursor: AtomicU64,
+    /// Exclusive end byte. `u64::MAX` means unbounded (unknown total length).
+    end: AtomicU64,
+    ewma_bps: AtomicU64,
+    state: AtomicU8,
+}
+
+impl LiveSegment {
+    fn from_record(rec: &SegmentRecord) -> Self {
+        Self {
+            id: rec.id,
+            start: rec.start_byte,
+            cursor: AtomicU64::new(rec.cursor_byte),
+            end: AtomicU64::new(rec.end_byte.unwrap_or(u64::MAX)),
+            ewma_bps: AtomicU64::new(0),
+            state: AtomicU8::new(encode_state(rec.state)),
+        }
+    }
+
+    fn to_record(&self, download_id: &str) -> SegmentRecord {
+        let end = self.end.load(Ordering::Acquire);
+        SegmentRecord {
+            id: self.id,
+            download_id: download_id.to_string(),
+            start_byte: self.start,
+            cursor_byte: self.cursor.load(Ordering::Acquire),
+            end_byte: if end == u64::MAX { None } else { Some(end) },
+            state: decode_state(self.state.load(Ordering::Acquire)),
+        }
+    }
+
+    fn to_snapshot(&self) -> SegmentSnapshot {
+        let end = self.end.load(Ordering::Acquire);
+        SegmentSnapshot {
+            id: self.id,
+            start_byte: self.start,
+            cursor_byte: self.cursor.load(Ordering::Acquire),
+            end_byte: if end == u64::MAX { None } else { Some(end) },
+            speed_bps: self.ewma_bps.load(Ordering::Relaxed),
+            state: decode_state(self.state.load(Ordering::Acquire)),
+        }
+    }
+
+    fn remaining(&self) -> u64 {
+        let end = self.end.load(Ordering::Acquire);
+        if end == u64::MAX {
+            return 0;
+        }
+        let cursor = self.cursor.load(Ordering::Acquire);
+        end.saturating_sub(cursor)
+    }
+
+    fn update_ewma(&self, sample_bps: u64) {
+        let prev = self.ewma_bps.load(Ordering::Relaxed);
+        let next = if prev == 0 {
+            sample_bps
+        } else {
+            ((prev as f64) * 0.65 + (sample_bps as f64) * 0.35) as u64
+        };
+        self.ewma_bps.store(next, Ordering::Relaxed);
+    }
+}
+
+struct SharedState {
+    segments: Mutex<Vec<Arc<LiveSegment>>>,
+    next_seg_id: AtomicU64,
+    bytes_written_total: AtomicU64,
+    active_workers: AtomicU64,
+    rate_limited: AtomicBool,
+    fatal_error: Mutex<Option<CoreError>>,
+    effective_host_cap: AtomicU64,
+    limiter: SpeedLimiter,
+    file: Arc<File>,
+    #[cfg(not(unix))]
+    file_lock: Mutex<()>,
+}
+
+impl SharedState {
+    fn write_at(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.write_all_at(data, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let _guard = self.file_lock.lock().expect("file mutex poisoned");
+            let mut f = self.file.as_ref();
+            f.seek(SeekFrom::Start(offset))?;
+            f.write_all(data)
+        }
+    }
+
+    fn total_downloaded(&self) -> u64 {
+        let segs = self.segments.lock().expect("segments mutex poisoned");
+        segs.iter()
+            .map(|s| s.cursor.load(Ordering::Acquire).saturating_sub(s.start))
+            .sum()
+    }
+
+    fn snapshots(&self) -> Vec<SegmentSnapshot> {
+        let segs = self.segments.lock().expect("segments mutex poisoned");
+        let mut out: Vec<SegmentSnapshot> = segs.iter().map(|s| s.to_snapshot()).collect();
+        out.sort_by_key(|s| s.start_byte);
+        out
+    }
+
+    fn records(&self, download_id: &str) -> Vec<SegmentRecord> {
+        let segs = self.segments.lock().expect("segments mutex poisoned");
+        let mut out: Vec<SegmentRecord> = segs.iter().map(|s| s.to_record(download_id)).collect();
+        out.sort_by_key(|s| s.start_byte);
+        out
+    }
+
+    fn steal_segment(&self, min_split_size: u64) -> Option<Arc<LiveSegment>> {
+        let mut segs = self.segments.lock().expect("segments mutex poisoned");
+        let threshold = min_split_size.saturating_mul(2);
+
+        // Pick the active segment with longest estimated remaining time,
+        // falling back to largest remaining byte range when speed is unknown.
+        let mut best_idx: Option<usize> = None;
+        let mut best_score: f64 = -1.0;
+
+        for (idx, seg) in segs.iter().enumerate() {
+            if decode_state(seg.state.load(Ordering::Acquire)) != SegmentState::Active {
+                continue;
+            }
+            let remaining = seg.remaining();
+            if remaining < threshold {
+                continue;
+            }
+            let bps = seg.ewma_bps.load(Ordering::Relaxed);
+            let score = if bps > 0 {
+                (remaining as f64 / bps as f64) + (remaining as f64 * 1e-12)
+            } else {
+                remaining as f64
+            };
+            if score > best_score {
+                best_score = score;
+                best_idx = Some(idx);
+            }
+        }
+
+        let idx = best_idx?;
+        let victim = &segs[idx];
+        let old_end = victim.end.load(Ordering::Acquire);
+        let cursor = victim.cursor.load(Ordering::Acquire);
+        let remaining = old_end.saturating_sub(cursor);
+        if remaining < threshold {
+            return None;
+        }
+        let mid = cursor + remaining / 2;
+        victim.end.store(mid, Ordering::Release);
+
+        let new_id = self.next_seg_id.fetch_add(1, Ordering::Relaxed) as i64;
+        let stolen = Arc::new(LiveSegment {
+            id: new_id,
+            start: mid,
+            cursor: AtomicU64::new(mid),
+            end: AtomicU64::new(old_end),
+            ewma_bps: AtomicU64::new(0),
+            state: AtomicU8::new(STATE_PENDING),
+        });
+        segs.push(Arc::clone(&stolen));
+        Some(stolen)
+    }
+
+    fn record_fatal(&self, err: CoreError) {
+        let mut guard = self.fatal_error.lock().expect("fatal_error mutex poisoned");
+        if guard.is_none() {
+            *guard = Some(err);
+        }
+    }
+}
+
+pub enum WorkerEvent {
+    Completed(i64),
+    RateLimited {
+        seg_id: i64,
+        retry_after_secs: Option<u64>,
+    },
+    Failed(i64, CoreError),
+    Paused,
+}
+
+pub struct EngineOutput {
+    pub record: DownloadRecord,
+    pub segments: Vec<SegmentRecord>,
+    pub rate_limited_count: u32,
+}
+
+pub async fn probe_url(client: &Client, url: &str) -> Result<ProbeResult> {
+    // Try HEAD first.
+    let head_resp = client.head(url).send().await;
+    if let Ok(resp) = head_resp {
+        if resp.status().is_success() {
+            let final_url = resp.url().to_string();
+            let headers = resp.headers();
+            let total_bytes = headers
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            let accept_ranges = headers
+                .get(ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.eq_ignore_ascii_case("bytes"))
+                .unwrap_or(false);
+            let etag = header_string(headers, ETAG);
+            let last_modified = header_string(headers, LAST_MODIFIED);
+            let suggested_filename = parse_content_disposition(headers);
+
+            if total_bytes.is_some() {
+                return Ok(ProbeResult {
+                    total_bytes,
+                    supports_range: accept_ranges,
+                    etag,
+                    last_modified,
+                    suggested_filename,
+                    final_url,
+                });
+            }
+        }
+    }
+
+    // Fallback: GET with Range: bytes=0-0 (handles servers/presigned URLs that reject HEAD).
+    let resp = client
+        .get(url)
+        .header(RANGE, "bytes=0-0")
+        .send()
+        .await?;
+
+    let status = resp.status();
+    if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
+        return Err(CoreError::RateLimited {
+            retry_after_secs: parse_retry_after(resp.headers()),
+        });
+    }
+    if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
+        return Err(CoreError::HttpStatus {
+            status: status.as_u16(),
+            message: status.canonical_reason().unwrap_or("error").to_string(),
+        });
+    }
+
+    let final_url = resp.url().to_string();
+    let headers = resp.headers();
+    let supports_range = status == StatusCode::PARTIAL_CONTENT;
+    let total_bytes = if supports_range {
+        parse_content_range_total(headers)
+    } else {
+        headers
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+    };
+    let etag = header_string(headers, ETAG);
+    let last_modified = header_string(headers, LAST_MODIFIED);
+    let suggested_filename = parse_content_disposition(headers);
+
+    Ok(ProbeResult {
+        total_bytes,
+        supports_range,
+        etag,
+        last_modified,
+        suggested_filename,
+        final_url,
+    })
+}
+
+pub fn infer_filename(url_str: &str, suggested: Option<&str>) -> String {
+    if let Some(name) = suggested {
+        let sanitized = sanitize_filename(name);
+        if !sanitized.is_empty() {
+            return sanitized;
+        }
+    }
+    if let Ok(parsed) = Url::parse(url_str) {
+        if let Some(last) = parsed.path_segments().and_then(|s| s.last()) {
+            let decoded = url_decode_simple(last);
+            let sanitized = sanitize_filename(&decoded);
+            if !sanitized.is_empty() {
+                return sanitized;
+            }
+        }
+    }
+    "download.bin".to_string()
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    raw.trim()
+        .trim_matches('"')
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
+            _ => c,
+        })
+        .collect::<String>()
+        .trim_matches('.')
+        .trim()
+        .to_string()
+}
+
+fn url_decode_simple(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn header_string(headers: &reqwest::header::HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_content_range_total(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let value = headers.get(CONTENT_RANGE)?.to_str().ok()?;
+    let total = value.split('/').nth(1)?;
+    if total == "*" {
+        None
+    } else {
+        total.trim().parse::<u64>().ok()
+    }
+}
+
+fn parse_content_disposition(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let value = headers.get(CONTENT_DISPOSITION)?.to_str().ok()?;
+    let mut plain_name: Option<String> = None;
+    let mut ext_name: Option<String> = None;
+
+    for part in value.split(';') {
+        let part = part.trim();
+        let lower = part.to_ascii_lowercase();
+        if lower.starts_with("filename*=") {
+            let rest = &part[10..];
+            // RFC 5987: UTF-8''encoded-name
+            let val = rest.split("''").nth(1).unwrap_or(rest);
+            let decoded = url_decode_simple(val.trim().trim_matches('"'));
+            if !decoded.trim().is_empty() {
+                ext_name = Some(decoded);
+            }
+        } else if lower.starts_with("filename=") {
+            let rest = &part[9..];
+            let decoded = url_decode_simple(rest.trim().trim_matches('"'));
+            if !decoded.trim().is_empty() {
+                plain_name = Some(decoded);
+            }
+        }
+    }
+
+    // Prefer RFC 5987 filename*= over plain filename=.
+    ext_name.or(plain_name)
+}
+
+pub fn resolve_unique_filename(save_dir: &std::path::Path, filename: &str) -> String {
+    let candidate = save_dir.join(filename);
+    if !candidate.exists() {
+        return filename.to_string();
+    }
+    let path = std::path::Path::new(filename);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(filename);
+    let ext = path.extension().and_then(|e| e.to_str());
+
+    for n in 1..1000u32 {
+        let alt = match ext {
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
+        };
+        if !save_dir.join(&alt).exists() {
+            return alt;
+        }
+    }
+    filename.to_string()
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+pub async fn run_download<F, C>(
+    client: Client,
+    mut record: DownloadRecord,
+    existing_segments: Vec<SegmentRecord>,
+    config: EngineConfig,
+    host_cap: u32,
+    limiter: SpeedLimiter,
+    mut cancel_rx: watch::Receiver<bool>,
+    on_snapshot: F,
+    on_checkpoint: C,
+) -> std::result::Result<EngineOutput, (CoreError, DownloadRecord, Vec<SegmentRecord>)>
+where
+    F: Fn(DownloadSnapshot) + Send + Sync + 'static,
+    C: Fn(u64, Vec<SegmentRecord>) + Send + Sync + 'static,
+{
+    // Probe if we haven't probed yet (or total_bytes unknown).
+    if record.total_bytes.is_none() || existing_segments.is_empty() {
+        record.status = DownloadStatus::Probing;
+        emit_snapshot(&on_snapshot, &record, 0, 0, Vec::new());
+
+        match probe_url(&client, &record.url).await {
+            Ok(probe) => {
+                record.total_bytes = probe.total_bytes;
+                record.supports_range = probe.supports_range;
+                record.etag = probe.etag;
+                record.last_modified = probe.last_modified;
+
+                // Update filename from Content-Disposition or redirected final URL when
+                // the current name looks auto-inferred (or is missing an extension).
+                let current_looks_generic = record.filename == "download.bin"
+                    || !record.filename.contains('.')
+                    || record.filename == infer_filename(&record.url, None);
+
+                if current_looks_generic {
+                    let server_name = probe.suggested_filename.as_deref();
+                    let next_name = infer_filename(&probe.final_url, server_name);
+                    if next_name != "download.bin" && next_name != record.filename {
+                        let new_cat = crate::category::Category::from_filename(&next_name);
+                        record.category = new_cat;
+                        record.filename = resolve_unique_filename(&record.save_dir, &next_name);
+                    }
+                }
+            }
+            Err(err) => {
+                record.status = DownloadStatus::Failed;
+                record.error_message = Some(err.to_string());
+                return Err((err, record, existing_segments));
+            }
+        }
+    }
+
+    if let Err(err) = std::fs::create_dir_all(&record.save_dir) {
+        record.status = DownloadStatus::Failed;
+        record.error_message = Some(err.to_string());
+        return Err((CoreError::Io(err), record, existing_segments));
+    }
+
+    let output_path = record.output_path();
+    let file = match OpenOptions::new()
+        .create(true)
+        .write(true)
+        .read(true)
+        .truncate(false)
+        .open(&output_path)
+    {
+        Ok(f) => f,
+        Err(err) => {
+            record.status = DownloadStatus::Failed;
+            record.error_message = Some(err.to_string());
+            return Err((CoreError::Io(err), record, existing_segments));
+        }
+    };
+
+    if let Some(total) = record.total_bytes {
+        if let Err(err) = file.set_len(total) {
+            record.status = DownloadStatus::Failed;
+            record.error_message = Some(err.to_string());
+            return Err((CoreError::Io(err), record, existing_segments));
+        }
+    }
+
+    let initial_segments: Vec<Arc<LiveSegment>> = if !existing_segments.is_empty() && record.supports_range {
+        existing_segments
+            .iter()
+            .map(|s| Arc::new(LiveSegment::from_record(s)))
+            .collect()
+    } else {
+        vec![Arc::new(LiveSegment {
+            id: 1,
+            start: 0,
+            cursor: AtomicU64::new(0),
+            end: AtomicU64::new(record.total_bytes.unwrap_or(u64::MAX)),
+            ewma_bps: AtomicU64::new(0),
+            state: AtomicU8::new(STATE_PENDING),
+        })]
+    };
+
+    let max_id = initial_segments.iter().map(|s| s.id as u64).max().unwrap_or(0);
+    let initial_downloaded: u64 = initial_segments
+        .iter()
+        .map(|s| s.cursor.load(Ordering::Acquire).saturating_sub(s.start))
+        .sum();
+
+    let effective_cap = record.max_connections.min(host_cap.max(1)).max(1);
+    let shared = Arc::new(SharedState {
+        segments: Mutex::new(initial_segments.clone()),
+        next_seg_id: AtomicU64::new(max_id + 1),
+        bytes_written_total: AtomicU64::new(initial_downloaded),
+        active_workers: AtomicU64::new(0),
+        rate_limited: AtomicBool::new(false),
+        fatal_error: Mutex::new(None),
+        effective_host_cap: AtomicU64::new(effective_cap as u64),
+        limiter,
+        file: Arc::new(file),
+        #[cfg(not(unix))]
+        file_lock: Mutex::new(()),
+    });
+
+    record.status = DownloadStatus::Downloading;
+    record.error_message = None;
+
+    let (evt_tx, mut evt_rx) = mpsc::channel::<WorkerEvent>(128);
+    let can_split = record.supports_range
+        && record
+            .total_bytes
+            .map(|t| t >= config.min_file_size_to_split)
+            .unwrap_or(false);
+    let min_split_size = record
+        .total_bytes
+        .map(|t| config.effective_min_split_size(t))
+        .unwrap_or(config.min_split_size);
+
+    let validator = record.etag.clone().or_else(|| record.last_modified.clone());
+
+    // Spawn workers for any incomplete existing segments up to effective_cap.
+    let mut initial_pending: Vec<Arc<LiveSegment>> = initial_segments
+        .into_iter()
+        .filter(|s| decode_state(s.state.load(Ordering::Acquire)) != SegmentState::Completed)
+        .collect();
+
+    let mut queued_segments: Vec<Arc<LiveSegment>> = Vec::new();
+    let max_initial = if can_split {
+        if record.total_bytes.unwrap_or(0) >= config.two_conn_threshold {
+            2.min(effective_cap as usize)
+        } else {
+            1
+        }
+    } else {
+        1
+    };
+
+    // Always resume existing split segments if present; otherwise start gently.
+    let spawn_now = if initial_pending.len() > 1 {
+        initial_pending.len().min(effective_cap as usize)
+    } else {
+        max_initial.min(initial_pending.len())
+    };
+
+    for _ in 0..spawn_now {
+        if let Some(seg) = initial_pending.first().cloned() {
+            initial_pending.remove(0);
+            spawn_worker(
+                client.clone(),
+                record.url.clone(),
+                validator.clone(),
+                record.supports_range,
+                seg,
+                Arc::clone(&shared),
+                config.max_segment_retries,
+                cancel_rx.clone(),
+                evt_tx.clone(),
+            );
+        }
+    }
+    queued_segments.extend(initial_pending);
+
+    // If resuming a single segment on a large file, consider ramping up after eval window.
+    let mut prev_eval_bytes = shared.bytes_written_total.load(Ordering::Relaxed);
+    let mut prev_eval_time = Instant::now();
+    let mut prev_ramp_bps: Option<f64> = None;
+    let mut rate_limited_count: u32 = 0;
+    let mut retry_not_before: Option<Instant> = None;
+
+    let mut snap_tick = tokio::time::interval(config.snapshot_interval);
+    let mut ramp_tick = tokio::time::interval(config.ramp_eval_interval);
+    let mut checkpoint_tick = tokio::time::interval(Duration::from_secs(3));
+    // Consume immediate initial ticks.
+    snap_tick.tick().await;
+    ramp_tick.tick().await;
+    checkpoint_tick.tick().await;
+
+    let mut last_snap_bytes = prev_eval_bytes;
+    let mut last_snap_time = Instant::now();
+    let mut smoothed_total_bps: f64 = 0.0;
+
+    loop {
+        tokio::select! {
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    break;
+                }
+            }
+            Some(evt) = evt_rx.recv() => {
+                match evt {
+                    WorkerEvent::Completed(_seg_id) => {
+                        let active = shared.active_workers.load(Ordering::Relaxed) as u32;
+                        let cap = shared.effective_host_cap.load(Ordering::Relaxed) as u32;
+                        let can_dispatch_retry = retry_not_before
+                            .map(|t| Instant::now() >= t)
+                            .unwrap_or(true);
+                        if can_dispatch_retry && active < cap {
+                            if let Some(next) = queued_segments.pop() {
+                                spawn_worker(
+                                    client.clone(),
+                                    record.url.clone(),
+                                    validator.clone(),
+                                    record.supports_range,
+                                    next,
+                                    Arc::clone(&shared),
+                                    config.max_segment_retries,
+                                    cancel_rx.clone(),
+                                    evt_tx.clone(),
+                                );
+                                continue;
+                            }
+                        }
+                        if queued_segments.is_empty()
+                            && can_split
+                            && !shared.rate_limited.load(Ordering::Relaxed)
+                        {
+                            // Dynamic work-stealing: finish the slowest/largest active segment.
+                            if let Some(stolen) = shared.steal_segment(min_split_size) {
+                                debug!("work-stole segment {} ({}..{:?})", stolen.id, stolen.start, stolen.end.load(Ordering::Relaxed));
+                                spawn_worker(
+                                    client.clone(),
+                                    record.url.clone(),
+                                    validator.clone(),
+                                    true,
+                                    stolen,
+                                    Arc::clone(&shared),
+                                    config.max_segment_retries,
+                                    cancel_rx.clone(),
+                                    evt_tx.clone(),
+                                );
+                            }
+                        }
+                    }
+                    WorkerEvent::RateLimited { seg_id, retry_after_secs } => {
+                        rate_limited_count += 1;
+                        shared.rate_limited.store(true, Ordering::Relaxed);
+                        let cur = shared.effective_host_cap.load(Ordering::Relaxed) as u32;
+                        let new_cap = (cur / 2).max(1);
+                        shared.effective_host_cap.store(new_cap as u64, Ordering::Relaxed);
+                        let delay = Duration::from_secs(retry_after_secs.unwrap_or(1).min(10));
+                        retry_not_before = Some(Instant::now() + delay);
+                        warn!("rate limited on segment {seg_id}; halving host cap {cur} -> {new_cap} (retry_after={retry_after_secs:?}s)");
+                        if let Some(seg) = find_segment(&shared, seg_id) {
+                            seg.state.store(STATE_PENDING, Ordering::Release);
+                            queued_segments.push(seg);
+                        }
+                    }
+                    WorkerEvent::Failed(seg_id, err) => {
+                        warn!("segment {seg_id} failed: {err}");
+                        shared.record_fatal(err);
+                    }
+                    WorkerEvent::Paused => {}
+                }
+            }
+            _ = ramp_tick.tick() => {
+                if !can_split || shared.rate_limited.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let now = Instant::now();
+                let dt = now.duration_since(prev_eval_time).as_secs_f64();
+                let cur_bytes = shared.bytes_written_total.load(Ordering::Relaxed);
+                if dt < 0.2 {
+                    continue;
+                }
+                let sample_bps = (cur_bytes.saturating_sub(prev_eval_bytes) as f64) / dt;
+                prev_eval_bytes = cur_bytes;
+                prev_eval_time = now;
+
+                let active = shared.active_workers.load(Ordering::Relaxed) as u32;
+                let cap = shared.effective_host_cap.load(Ordering::Relaxed) as u32;
+                if active >= cap {
+                    continue;
+                }
+
+                // Stall detector: if a worker is crawling at < 15% of median active speed,
+                // steal half of its remaining bytes so it doesn't hold up completion.
+                if active >= 2 {
+                    let mut speeds: Vec<u64> = shared
+                        .segments
+                        .lock()
+                        .expect("segments mutex")
+                        .iter()
+                        .filter(|s| decode_state(s.state.load(Ordering::Acquire)) == SegmentState::Active)
+                        .map(|s| s.ewma_bps.load(Ordering::Relaxed))
+                        .filter(|&v| v > 0)
+                        .collect();
+                    if speeds.len() >= 2 {
+                        speeds.sort_unstable();
+                        let median = speeds[speeds.len() / 2];
+                        let has_stall = speeds[0] < (median * 15 / 100);
+                        if has_stall {
+                            if let Some(stolen) = shared.steal_segment(min_split_size) {
+                                debug!("stall-detector stole segment {} (min={} < 15% of median={})", stolen.id, speeds[0], median);
+                                spawn_worker(
+                                    client.clone(),
+                                    record.url.clone(),
+                                    validator.clone(),
+                                    true,
+                                    stolen,
+                                    Arc::clone(&shared),
+                                    config.max_segment_retries,
+                                    cancel_rx.clone(),
+                                    evt_tx.clone(),
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // Ramp up only if the previous split increased aggregate throughput
+                // by at least marginal_gain_threshold (diminishing returns guard).
+                let should_ramp = match prev_ramp_bps {
+                    None => active == 1 && sample_bps > 0.0,
+                    Some(base) if base <= 0.0 => true,
+                    Some(base) => (sample_bps - base) / base >= config.marginal_gain_threshold,
+                };
+
+                if should_ramp {
+                    if let Some(stolen) = shared.steal_segment(min_split_size) {
+                        prev_ramp_bps = Some(sample_bps);
+                        debug!("adaptive ramp-up: opening worker {} (baseline {:.0} B/s, active={})", stolen.id, sample_bps, active + 1);
+                        spawn_worker(
+                            client.clone(),
+                            record.url.clone(),
+                            validator.clone(),
+                            true,
+                            stolen,
+                            Arc::clone(&shared),
+                            config.max_segment_retries,
+                            cancel_rx.clone(),
+                            evt_tx.clone(),
+                        );
+                    }
+                }
+            }
+            _ = snap_tick.tick() => {
+                let now = Instant::now();
+                let dt = now.duration_since(last_snap_time).as_secs_f64().max(0.001);
+                let cur_bytes = shared.bytes_written_total.load(Ordering::Relaxed);
+                let instant_bps = (cur_bytes.saturating_sub(last_snap_bytes) as f64) / dt;
+                smoothed_total_bps = if smoothed_total_bps == 0.0 {
+                    instant_bps
+                } else {
+                    smoothed_total_bps * 0.6 + instant_bps * 0.4
+                };
+                last_snap_bytes = cur_bytes;
+                last_snap_time = now;
+
+                record.downloaded_bytes = shared.total_downloaded();
+                emit_snapshot(
+                    &on_snapshot,
+                    &record,
+                    smoothed_total_bps as u64,
+                    shared.active_workers.load(Ordering::Relaxed) as usize,
+                    shared.snapshots(),
+                );
+            }
+            _ = checkpoint_tick.tick() => {
+                // Periodically persist segment cursors so crash/kill -9 loses at most ~3s of progress.
+                let dl_bytes = shared.total_downloaded();
+                on_checkpoint(dl_bytes, shared.records(&record.id));
+            }
+        }
+
+        // Dispatch any queued (including rate-limit-retried) segments once backoff expires.
+        if !*cancel_rx.borrow() && !queued_segments.is_empty() {
+            let ready = retry_not_before
+                .map(|t| Instant::now() >= t)
+                .unwrap_or(true);
+            if ready {
+                retry_not_before = None;
+                let cap = shared.effective_host_cap.load(Ordering::Relaxed) as u32;
+                while (shared.active_workers.load(Ordering::Relaxed) as u32) < cap {
+                    let Some(next) = queued_segments.pop() else {
+                        break;
+                    };
+                    spawn_worker(
+                        client.clone(),
+                        record.url.clone(),
+                        validator.clone(),
+                        record.supports_range,
+                        next,
+                        Arc::clone(&shared),
+                        config.max_segment_retries,
+                        cancel_rx.clone(),
+                        evt_tx.clone(),
+                    );
+                }
+            }
+        }
+
+        if shared.active_workers.load(Ordering::Relaxed) == 0 && queued_segments.is_empty() {
+            break;
+        }
+        if shared.fatal_error.lock().expect("fatal_error mutex").is_some()
+            && shared.active_workers.load(Ordering::Relaxed) == 0
+        {
+            break;
+        }
+    }
+
+    // Drain any remaining running workers if paused.
+    let paused = *cancel_rx.borrow();
+    if paused {
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while shared.active_workers.load(Ordering::Relaxed) > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    }
+
+    let final_segments = shared.records(&record.id);
+    record.downloaded_bytes = shared.total_downloaded();
+
+    if let Err(err) = shared.file.sync_data() {
+        warn!("file sync warning: {err}");
+    }
+
+    if paused {
+        record.status = DownloadStatus::Paused;
+        emit_snapshot(&on_snapshot, &record, 0, 0, shared.snapshots());
+        return Err((CoreError::Paused, record, final_segments));
+    }
+
+    if let Some(err) = shared.fatal_error.lock().expect("fatal_error mutex").take() {
+        record.status = DownloadStatus::Failed;
+        record.error_message = Some(err.to_string());
+        emit_snapshot(&on_snapshot, &record, 0, 0, shared.snapshots());
+        return Err((err, record, final_segments));
+    }
+
+    let all_done = final_segments
+        .iter()
+        .all(|s| s.state == SegmentState::Completed);
+
+    if all_done {
+        record.error_message = None;
+        if let Some(total) = record.total_bytes {
+            record.downloaded_bytes = total;
+        }
+        record.verification_status = crate::models::VerificationStatus::Verifying;
+        emit_snapshot(&on_snapshot, &record, 0, 0, shared.snapshots());
+
+        let path = record.output_path();
+        let expected_total = record.total_bytes;
+        let expected_sha = record.expected_sha256.clone();
+        let segs_for_verify = final_segments.clone();
+
+        let verify_res = tokio::task::spawn_blocking(move || {
+            crate::verify::verify_downloaded_file(
+                &path,
+                expected_total,
+                expected_sha.as_deref(),
+                &segs_for_verify,
+            )
+        })
+        .await;
+
+        match verify_res {
+            Ok(Ok(report)) => {
+                record.actual_sha256 = Some(report.sha256.clone());
+                if !report.size_ok {
+                    record.verification_status = crate::models::VerificationStatus::Failed;
+                    record.error_message = Some(format!(
+                        "size mismatch: expected {:?} bytes, got {} bytes",
+                        record.total_bytes, report.file_size
+                    ));
+                } else if !report.segments_ok {
+                    record.verification_status = crate::models::VerificationStatus::Failed;
+                    record.error_message = Some("segment integrity check failed (gap or incomplete range)".to_string());
+                } else if report.checksum_ok == Some(false) {
+                    record.verification_status = crate::models::VerificationStatus::Failed;
+                    record.error_message = Some(format!(
+                        "SHA-256 mismatch (got {})",
+                        &report.sha256[..report.sha256.len().min(16)]
+                    ));
+                } else if report.checksum_ok == Some(true) {
+                    record.verification_status = crate::models::VerificationStatus::ChecksumVerified;
+                } else {
+                    record.verification_status = crate::models::VerificationStatus::Verified;
+                }
+            }
+            Ok(Err(e)) => {
+                record.verification_status = crate::models::VerificationStatus::Failed;
+                record.error_message = Some(format!("verification error: {e}"));
+            }
+            Err(e) => {
+                record.verification_status = crate::models::VerificationStatus::Failed;
+                record.error_message = Some(format!("verification task failed: {e}"));
+            }
+        }
+
+        record.status = DownloadStatus::Completed;
+        emit_snapshot(&on_snapshot, &record, 0, 0, shared.snapshots());
+        Ok(EngineOutput {
+            record,
+            segments: final_segments,
+            rate_limited_count,
+        })
+    } else {
+        let err = CoreError::HttpStatus {
+            status: 0,
+            message: "download stopped with incomplete segments".to_string(),
+        };
+        record.status = DownloadStatus::Failed;
+        record.error_message = Some(err.to_string());
+        emit_snapshot(&on_snapshot, &record, 0, 0, shared.snapshots());
+        Err((err, record, final_segments))
+    }
+}
+
+fn find_segment(shared: &SharedState, seg_id: i64) -> Option<Arc<LiveSegment>> {
+    let segs = shared.segments.lock().expect("segments mutex poisoned");
+    segs.iter().find(|s| s.id == seg_id).cloned()
+}
+
+fn emit_snapshot<F: Fn(DownloadSnapshot)>(
+    on_snapshot: &F,
+    record: &DownloadRecord,
+    speed_bps: u64,
+    active_connections: usize,
+    segments: Vec<SegmentSnapshot>,
+) {
+    on_snapshot(DownloadSnapshot {
+        id: record.id.clone(),
+        filename: record.filename.clone(),
+        save_dir: record.save_dir.clone(),
+        category: record.category,
+        url: record.url.clone(),
+        queue_id: record.queue_id.clone(),
+        status: record.status,
+        total_bytes: record.total_bytes,
+        downloaded_bytes: record.downloaded_bytes,
+        speed_bps,
+        active_connections,
+        supports_range: record.supports_range,
+        expected_sha256: record.expected_sha256.clone(),
+        actual_sha256: record.actual_sha256.clone(),
+        verification_status: record.verification_status,
+        error_message: record.error_message.clone(),
+        created_at: record.created_at,
+        segments,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_worker(
+    client: Client,
+    url: String,
+    validator: Option<String>,
+    supports_range: bool,
+    segment: Arc<LiveSegment>,
+    shared: Arc<SharedState>,
+    max_retries: u32,
+    mut cancel_rx: watch::Receiver<bool>,
+    evt_tx: mpsc::Sender<WorkerEvent>,
+) {
+    segment.state.store(STATE_ACTIVE, Ordering::Release);
+    shared.active_workers.fetch_add(1, Ordering::Relaxed);
+
+    tokio::spawn(async move {
+        let result = download_segment(
+            &client,
+            &url,
+            validator.as_deref(),
+            supports_range,
+            &segment,
+            &shared,
+            max_retries,
+            &mut cancel_rx,
+        )
+        .await;
+
+        shared.active_workers.fetch_sub(1, Ordering::Relaxed);
+
+        match result {
+            Ok(()) => {
+                segment.state.store(STATE_COMPLETED, Ordering::Release);
+                segment.ewma_bps.store(0, Ordering::Relaxed);
+                let _ = evt_tx.send(WorkerEvent::Completed(segment.id)).await;
+            }
+            Err(CoreError::Paused) => {
+                segment.state.store(STATE_PENDING, Ordering::Release);
+                segment.ewma_bps.store(0, Ordering::Relaxed);
+                let _ = evt_tx.send(WorkerEvent::Paused).await;
+            }
+            Err(CoreError::RateLimited { retry_after_secs }) => {
+                segment.ewma_bps.store(0, Ordering::Relaxed);
+                let _ = evt_tx
+                    .send(WorkerEvent::RateLimited {
+                        seg_id: segment.id,
+                        retry_after_secs,
+                    })
+                    .await;
+            }
+            Err(err) => {
+                segment.state.store(STATE_FAILED, Ordering::Release);
+                segment.ewma_bps.store(0, Ordering::Relaxed);
+                let _ = evt_tx.send(WorkerEvent::Failed(segment.id, err)).await;
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_segment(
+    client: &Client,
+    url: &str,
+    validator: Option<&str>,
+    supports_range: bool,
+    segment: &LiveSegment,
+    shared: &SharedState,
+    max_retries: u32,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    let mut attempt: u32 = 0;
+
+    loop {
+        if *cancel_rx.borrow() {
+            return Err(CoreError::Paused);
+        }
+
+        let start = segment.cursor.load(Ordering::Acquire);
+        let end = segment.end.load(Ordering::Acquire);
+        if end != u64::MAX && start >= end {
+            return Ok(());
+        }
+
+        let mut req = client.get(url);
+        let sent_range = if supports_range && end != u64::MAX {
+            req = req.header(RANGE, format!("bytes={start}-{}", end - 1));
+            if let Some(v) = validator {
+                req = req.header(IF_RANGE, v);
+            }
+            true
+        } else if supports_range && start > 0 {
+            req = req.header(RANGE, format!("bytes={start}-"));
+            if let Some(v) = validator {
+                req = req.header(IF_RANGE, v);
+            }
+            true
+        } else {
+            false
+        };
+
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(err) => {
+                attempt += 1;
+                if attempt > max_retries {
+                    return Err(CoreError::Http(err));
+                }
+                backoff_sleep(attempt, cancel_rx).await?;
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
+            return Err(CoreError::RateLimited {
+                retry_after_secs: parse_retry_after(resp.headers()),
+            });
+        }
+
+        if sent_range && status == StatusCode::OK {
+            // Server ignored Range/If-Range (file changed or range disallowed mid-flight).
+            if start > 0 || segment.start > 0 {
+                return Err(CoreError::RemoteChanged);
+            }
+        } else if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
+            if status.is_server_error() && attempt < max_retries {
+                attempt += 1;
+                backoff_sleep(attempt, cancel_rx).await?;
+                continue;
+            }
+            return Err(CoreError::HttpStatus {
+                status: status.as_u16(),
+                message: status.canonical_reason().unwrap_or("error").to_string(),
+            });
+        }
+
+        const WRITE_BUF_SIZE: usize = 256 * 1024;
+        let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_BUF_SIZE);
+        let mut buf_start = segment.cursor.load(Ordering::Acquire);
+
+        let flush_buf = |buf: &mut Vec<u8>, start_off: u64| -> std::io::Result<u64> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            shared.write_at(start_off, buf)?;
+            let n = buf.len() as u64;
+            buf.clear();
+            segment.cursor.fetch_add(n, Ordering::Release);
+            Ok(n)
+        };
+
+        let mut stream = resp.bytes_stream();
+        let mut window_bytes: u64 = 0;
+        let mut window_start = Instant::now();
+        let mut stream_err: Option<String> = None;
+
+        loop {
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        let _ = flush_buf(&mut write_buf, buf_start);
+                        return Err(CoreError::Paused);
+                    }
+                }
+                item_res = tokio::time::timeout(Duration::from_secs(20), stream.next()) => {
+                    let item = match item_res {
+                        Ok(Some(it)) => it,
+                        Ok(None) => break,
+                        Err(_) => {
+                            stream_err = Some("read timeout (stalled socket)".to_string());
+                            break;
+                        }
+                    };
+                    let chunk = match item {
+                        Ok(c) => c,
+                        Err(e) => {
+                            stream_err = Some(e.to_string());
+                            break;
+                        }
+                    };
+
+                    let cur = buf_start + write_buf.len() as u64;
+                    let cur_end = segment.end.load(Ordering::Acquire);
+                    if cur_end != u64::MAX && cur >= cur_end {
+                        let _ = flush_buf(&mut write_buf, buf_start)?;
+                        return Ok(());
+                    }
+
+                    let slice = if cur_end != u64::MAX {
+                        let allowed = (cur_end - cur) as usize;
+                        if chunk.len() > allowed {
+                            &chunk[..allowed]
+                        } else {
+                            &chunk[..]
+                        }
+                    } else {
+                        &chunk[..]
+                    };
+
+                    if !slice.is_empty() {
+                        if write_buf.is_empty() {
+                            buf_start = segment.cursor.load(Ordering::Acquire);
+                        }
+                        write_buf.extend_from_slice(slice);
+                        let written = slice.len() as u64;
+                        shared.bytes_written_total.fetch_add(written, Ordering::Relaxed);
+                        window_bytes += written;
+                        attempt = 0;
+
+                        if write_buf.len() >= WRITE_BUF_SIZE {
+                            let flushed = write_buf.len() as u64;
+                            shared.limiter.consume(flushed).await;
+                            flush_buf(&mut write_buf, buf_start)?;
+                            buf_start = segment.cursor.load(Ordering::Acquire);
+                        }
+
+                        let elapsed = window_start.elapsed();
+                        if elapsed >= Duration::from_millis(200) {
+                            let bps = (window_bytes as f64 / elapsed.as_secs_f64()) as u64;
+                            segment.update_ewma(bps);
+                            window_bytes = 0;
+                            window_start = Instant::now();
+                        }
+                    }
+
+                    let new_cur = buf_start + write_buf.len() as u64;
+                    if cur_end != u64::MAX && new_cur >= cur_end {
+                        let flushed = write_buf.len() as u64;
+                        if flushed > 0 {
+                            shared.limiter.consume(flushed).await;
+                            flush_buf(&mut write_buf, buf_start)?;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        if !write_buf.is_empty() {
+            let flushed = write_buf.len() as u64;
+            shared.limiter.consume(flushed).await;
+            flush_buf(&mut write_buf, buf_start)?;
+        }
+
+        if let Some(err_msg) = stream_err {
+            attempt += 1;
+            if attempt > max_retries {
+                return Err(CoreError::HttpStatus {
+                    status: 0,
+                    message: err_msg,
+                });
+            }
+            backoff_sleep(attempt, cancel_rx).await?;
+            continue;
+        }
+
+        // Stream ended cleanly. Check if we reached our assigned end.
+        let final_cur = segment.cursor.load(Ordering::Acquire);
+        let final_end = segment.end.load(Ordering::Acquire);
+        if final_end == u64::MAX || final_cur >= final_end {
+            return Ok(());
+        }
+
+        // Premature EOF on a known range: retry.
+        attempt += 1;
+        if attempt > max_retries {
+            return Err(CoreError::HttpStatus {
+                status: 0,
+                message: format!("premature EOF at byte {final_cur} of {final_end}"),
+            });
+        }
+        backoff_sleep(attempt, cancel_rx).await?;
+    }
+}
+
+async fn backoff_sleep(attempt: u32, cancel_rx: &mut watch::Receiver<bool>) -> Result<()> {
+    let base_ms = 250u64.saturating_mul(1u64 << attempt.min(5));
+    let delay = Duration::from_millis(base_ms.min(8_000));
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => Ok(()),
+        _ = cancel_rx.changed() => {
+            if *cancel_rx.borrow() {
+                Err(CoreError::Paused)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}

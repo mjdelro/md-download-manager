@@ -1,0 +1,25 @@
+[package]
+name = "md-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2"] }
+futures-util = "0.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+tracing = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = { version = "0.10", features = ["asm"] }
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "fs"] }
+tempfile = "3"

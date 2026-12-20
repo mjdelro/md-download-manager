@@ -1,0 +1,529 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::category::Category;
+use crate::error::{CoreError, Result};
+use crate::models::{
+    DownloadRecord, DownloadStatus, HostLimit, QueueRecord, ScheduleRule, SegmentRecord,
+    SegmentState, VerificationStatus,
+};
+
+pub const DEFAULT_QUEUE_ID: &str = "default";
+
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Database {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        if let Some(parent) = path.as_ref().parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS queues (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                max_concurrent INTEGER NOT NULL,
+                speed_limit_bps INTEGER,
+                schedule_json TEXT NOT NULL,
+                enabled INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS downloads (
+                id TEXT PRIMARY KEY,
+                url TEXT NOT NULL,
+                host TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                save_dir TEXT NOT NULL,
+                queue_id TEXT NOT NULL REFERENCES queues(id),
+                status TEXT NOT NULL,
+                total_bytes INTEGER,
+                downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                supports_range INTEGER NOT NULL DEFAULT 0,
+                etag TEXT,
+                last_modified TEXT,
+                max_connections INTEGER NOT NULL,
+                speed_limit_bps INTEGER,
+                expected_sha256 TEXT,
+                actual_sha256 TEXT,
+                verification_status TEXT NOT NULL DEFAULT 'none',
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS segments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                download_id TEXT NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+                start_byte INTEGER NOT NULL,
+                cursor_byte INTEGER NOT NULL,
+                end_byte INTEGER,
+                state TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_segments_download_id
+                ON segments(download_id);
+
+            CREATE TABLE IF NOT EXISTS host_limits (
+                host TEXT PRIMARY KEY,
+                effective_max_connections INTEGER NOT NULL,
+                last_backoff_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );",
+        )?;
+
+        let default_schedule = serde_json::to_string(&ScheduleRule::default()).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO queues (id, name, max_concurrent, speed_limit_bps, schedule_json, enabled)
+             VALUES (?1, ?2, ?3, NULL, ?4, 1)",
+            params![DEFAULT_QUEUE_ID, "Default", 3i64, default_schedule],
+        )?;
+
+        // Backwards-compatible migrations for existing databases.
+        let _ = conn.execute("ALTER TABLE downloads ADD COLUMN expected_sha256 TEXT", []);
+        let _ = conn.execute("ALTER TABLE downloads ADD COLUMN actual_sha256 TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE downloads ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'none'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE downloads ADD COLUMN category TEXT NOT NULL DEFAULT 'general'",
+            [],
+        );
+        Ok(())
+    }
+
+    pub fn upsert_queue(&self, queue: &QueueRecord) -> Result<()> {
+        let schedule_json =
+            serde_json::to_string(&queue.schedule).unwrap_or_else(|_| "{}".to_string());
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO queues (id, name, max_concurrent, speed_limit_bps, schedule_json, enabled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                max_concurrent = excluded.max_concurrent,
+                speed_limit_bps = excluded.speed_limit_bps,
+                schedule_json = excluded.schedule_json,
+                enabled = excluded.enabled",
+            params![
+                queue.id,
+                queue.name,
+                queue.max_concurrent as i64,
+                queue.speed_limit_bps.map(|v| v as i64),
+                schedule_json,
+                queue.enabled as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_queues(&self) -> Result<Vec<QueueRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, max_concurrent, speed_limit_bps, schedule_json, enabled
+             FROM queues ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let schedule_json: String = row.get(4)?;
+            let schedule = serde_json::from_str(&schedule_json).unwrap_or_default();
+            Ok(QueueRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                max_concurrent: row.get::<_, i64>(2)?.max(1) as u32,
+                speed_limit_bps: row.get::<_, Option<i64>>(3)?.map(|v| v.max(0) as u64),
+                schedule,
+                enabled: row.get::<_, i64>(5)? != 0,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(CoreError::from)
+    }
+
+    pub fn get_queue(&self, queue_id: &str) -> Result<Option<QueueRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, max_concurrent, speed_limit_bps, schedule_json, enabled
+             FROM queues WHERE id = ?1",
+        )?;
+        stmt.query_row(params![queue_id], |row| {
+            let schedule_json: String = row.get(4)?;
+            let schedule = serde_json::from_str(&schedule_json).unwrap_or_default();
+            Ok(QueueRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                max_concurrent: row.get::<_, i64>(2)?.max(1) as u32,
+                speed_limit_bps: row.get::<_, Option<i64>>(3)?.map(|v| v.max(0) as u64),
+                schedule,
+                enabled: row.get::<_, i64>(5)? != 0,
+            })
+        })
+        .optional()
+        .map_err(CoreError::from)
+    }
+
+    pub fn insert_download(&self, dl: &DownloadRecord) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO downloads (
+                id, url, host, filename, save_dir, queue_id, status,
+                total_bytes, downloaded_bytes, supports_range, etag, last_modified,
+                max_connections, speed_limit_bps, expected_sha256, actual_sha256,
+                verification_status, category, error_message, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+            params![
+                dl.id,
+                dl.url,
+                dl.host,
+                dl.filename,
+                dl.save_dir.to_string_lossy().to_string(),
+                dl.queue_id,
+                dl.status.as_str(),
+                dl.total_bytes.map(|v| v as i64),
+                dl.downloaded_bytes as i64,
+                dl.supports_range as i64,
+                dl.etag,
+                dl.last_modified,
+                dl.max_connections as i64,
+                dl.speed_limit_bps.map(|v| v as i64),
+                dl.expected_sha256,
+                dl.actual_sha256,
+                dl.verification_status.as_str(),
+                dl.category.as_str(),
+                dl.error_message,
+                dl.created_at.to_rfc3339(),
+                dl.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_download(&self, dl: &DownloadRecord) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE downloads SET
+                url = ?2, host = ?3, filename = ?4, save_dir = ?5, queue_id = ?6,
+                status = ?7, total_bytes = ?8, downloaded_bytes = ?9, supports_range = ?10,
+                etag = ?11, last_modified = ?12, max_connections = ?13, speed_limit_bps = ?14,
+                expected_sha256 = ?15, actual_sha256 = ?16, verification_status = ?17,
+                category = ?18, error_message = ?19, updated_at = ?20
+             WHERE id = ?1",
+            params![
+                dl.id,
+                dl.url,
+                dl.host,
+                dl.filename,
+                dl.save_dir.to_string_lossy().to_string(),
+                dl.queue_id,
+                dl.status.as_str(),
+                dl.total_bytes.map(|v| v as i64),
+                dl.downloaded_bytes as i64,
+                dl.supports_range as i64,
+                dl.etag,
+                dl.last_modified,
+                dl.max_connections as i64,
+                dl.speed_limit_bps.map(|v| v as i64),
+                dl.expected_sha256,
+                dl.actual_sha256,
+                dl.verification_status.as_str(),
+                dl.category.as_str(),
+                dl.error_message,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_progress(
+        &self,
+        id: &str,
+        downloaded_bytes: u64,
+        status: DownloadStatus,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE downloads SET downloaded_bytes = ?2, status = ?3, updated_at = ?4 WHERE id = ?1",
+            params![
+                id,
+                downloaded_bytes as i64,
+                status.as_str(),
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_download(&self, id: &str) -> Result<Option<DownloadRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, url, host, filename, save_dir, queue_id, status,
+                    total_bytes, downloaded_bytes, supports_range, etag, last_modified,
+                    max_connections, speed_limit_bps, expected_sha256, actual_sha256,
+                    verification_status, category, error_message, created_at, updated_at
+             FROM downloads WHERE id = ?1",
+        )?;
+        stmt.query_row(params![id], row_to_download)
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn list_downloads(&self) -> Result<Vec<DownloadRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, url, host, filename, save_dir, queue_id, status,
+                    total_bytes, downloaded_bytes, supports_range, etag, last_modified,
+                    max_connections, speed_limit_bps, expected_sha256, actual_sha256,
+                    verification_status, category, error_message, created_at, updated_at
+             FROM downloads ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], row_to_download)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(CoreError::from)
+    }
+
+    pub fn delete_completed_records(&self) -> Result<usize> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let count = conn.execute("DELETE FROM downloads WHERE status = 'completed'", [])?;
+        Ok(count)
+    }
+
+    pub fn delete_download(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute("DELETE FROM downloads WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn replace_segments(&self, download_id: &str, segments: &[SegmentRecord]) -> Result<()> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM segments WHERE download_id = ?1",
+            params![download_id],
+        )?;
+        for seg in segments {
+            tx.execute(
+                "INSERT INTO segments (download_id, start_byte, cursor_byte, end_byte, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    download_id,
+                    seg.start_byte as i64,
+                    seg.cursor_byte as i64,
+                    seg.end_byte.map(|v| v as i64),
+                    seg.state.as_str(),
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Update existing segment rows in place when count matches (avoids DELETE + INSERT churn).
+    pub fn checkpoint_segments(&self, download_id: &str, segments: &[SegmentRecord]) -> Result<()> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let existing_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM segments WHERE download_id = ?1",
+            params![download_id],
+            |row| row.get(0),
+        )?;
+
+        let tx = conn.transaction()?;
+        if existing_count as usize == segments.len() && !segments.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE segments SET cursor_byte = ?2, end_byte = ?3, state = ?4
+                 WHERE download_id = ?1 AND start_byte = ?5",
+            )?;
+            for seg in segments {
+                stmt.execute(params![
+                    download_id,
+                    seg.cursor_byte as i64,
+                    seg.end_byte.map(|v| v as i64),
+                    seg.state.as_str(),
+                    seg.start_byte as i64,
+                ])?;
+            }
+            drop(stmt);
+            tx.commit()?;
+            return Ok(());
+        }
+
+        tx.execute(
+            "DELETE FROM segments WHERE download_id = ?1",
+            params![download_id],
+        )?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO segments (download_id, start_byte, cursor_byte, end_byte, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for seg in segments {
+                stmt.execute(params![
+                    download_id,
+                    seg.start_byte as i64,
+                    seg.cursor_byte as i64,
+                    seg.end_byte.map(|v| v as i64),
+                    seg.state.as_str(),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_segments(&self, download_id: &str) -> Result<Vec<SegmentRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, download_id, start_byte, cursor_byte, end_byte, state
+             FROM segments WHERE download_id = ?1 ORDER BY start_byte ASC",
+        )?;
+        let rows = stmt.query_map(params![download_id], |row| {
+            Ok(SegmentRecord {
+                id: row.get(0)?,
+                download_id: row.get(1)?,
+                start_byte: row.get::<_, i64>(2)?.max(0) as u64,
+                cursor_byte: row.get::<_, i64>(3)?.max(0) as u64,
+                end_byte: row.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u64),
+                state: SegmentState::parse(&row.get::<_, String>(5)?),
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(CoreError::from)
+    }
+
+    pub fn get_host_limit(&self, host: &str) -> Result<Option<HostLimit>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT host, effective_max_connections, last_backoff_at, expires_at
+             FROM host_limits WHERE host = ?1",
+        )?;
+        let limit = stmt
+            .query_row(params![host], |row| {
+                let last_str: String = row.get(2)?;
+                let exp_str: String = row.get(3)?;
+                Ok(HostLimit {
+                    host: row.get(0)?,
+                    effective_max_connections: row.get::<_, i64>(1)?.max(1) as u32,
+                    last_backoff_at: parse_dt(&last_str),
+                    expires_at: parse_dt(&exp_str),
+                })
+            })
+            .optional()?;
+
+        if let Some(ref l) = limit {
+            if l.expires_at < Utc::now() {
+                conn.execute("DELETE FROM host_limits WHERE host = ?1", params![host])?;
+                return Ok(None);
+            }
+        }
+        Ok(limit)
+    }
+
+    pub fn record_host_backoff(
+        &self,
+        host: &str,
+        current_max: u32,
+        ttl: std::time::Duration,
+    ) -> Result<u32> {
+        let new_max = (current_max / 2).max(1);
+        let now = Utc::now();
+        let expires = now + ChronoDuration::from_std(ttl).unwrap_or(ChronoDuration::hours(24));
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO host_limits (host, effective_max_connections, last_backoff_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(host) DO UPDATE SET
+                effective_max_connections = MIN(host_limits.effective_max_connections, excluded.effective_max_connections),
+                last_backoff_at = excluded.last_backoff_at,
+                expires_at = excluded.expires_at",
+            params![
+                host,
+                new_max as i64,
+                now.to_rfc3339(),
+                expires.to_rfc3339(),
+            ],
+        )?;
+        Ok(new_max)
+    }
+
+    /// On startup, recover downloads that were mid-flight when the app exited.
+    pub fn recover_interrupted(&self) -> Result<usize> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let count = conn.execute(
+            "UPDATE downloads SET status = ?1, updated_at = ?2
+             WHERE status IN ('probing', 'downloading')",
+            params![DownloadStatus::Paused.as_str(), Utc::now().to_rfc3339()],
+        )?;
+        Ok(count)
+    }
+}
+
+fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
+    let created_str: String = row.get(19)?;
+    let updated_str: String = row.get(20)?;
+    let filename: String = row.get(3)?;
+    let raw_cat: String = row.get(17)?;
+    let category = if raw_cat == "general" {
+        Category::from_filename(&filename)
+    } else {
+        Category::parse(&raw_cat)
+    };
+    Ok(DownloadRecord {
+        id: row.get(0)?,
+        url: row.get(1)?,
+        host: row.get(2)?,
+        filename,
+        save_dir: PathBuf::from(row.get::<_, String>(4)?),
+        category,
+        queue_id: row.get(5)?,
+        status: DownloadStatus::parse(&row.get::<_, String>(6)?),
+        total_bytes: row.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+        downloaded_bytes: row.get::<_, i64>(8)?.max(0) as u64,
+        supports_range: row.get::<_, i64>(9)? != 0,
+        etag: row.get(10)?,
+        last_modified: row.get(11)?,
+        max_connections: row.get::<_, i64>(12)?.max(1) as u32,
+        speed_limit_bps: row.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u64),
+        expected_sha256: row.get(14)?,
+        actual_sha256: row.get(15)?,
+        verification_status: VerificationStatus::parse(&row.get::<_, String>(16)?),
+        error_message: row.get(18)?,
+        created_at: parse_dt(&created_str),
+        updated_at: parse_dt(&updated_str),
+    })
+}
+
+fn parse_dt(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
+}

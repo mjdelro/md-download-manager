@@ -1,0 +1,23 @@
+[package]
+name = "md-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+md-core = { path = "../md-core" }
+slint = { version = "1.9", features = ["unstable-winit-030"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+rfd = "0.15"
+dirs = "5"
+chrono = "0.4"
+notify-rust = "4"
+arboard = "3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", default-features = false, features = ["async-io"] }
+
+[build-dependencies]
+slint-build = "1.9"

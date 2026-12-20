@@ -1,0 +1,127 @@
+<p align="center">
+  <img src="assets/logo.png" alt="MD Download Manager" width="128" />
+</p>
+
+<h1 align="center">MD Download Manager</h1>
+
+<p align="center">
+  A fast, lightweight native desktop download manager written in Rust and Slint.
+</p>
+
+---
+
+## Downloads
+
+| Platform | Package | Link |
+|---|---|---|
+| **Linux (x86_64)** | AppImage | [MDDownloadManager-0.1.0-x86_64.AppImage](https://github.com/mjdelro/md-download-manager/releases/latest/download/MDDownloadManager-0.1.0-x86_64.AppImage) |
+| **Windows (x64)** | MSI Installer | [MDDownloadManager-0.1.0-x64.msi](https://github.com/mjdelro/md-download-manager/releases/latest/download/MDDownloadManager-0.1.0-x64.msi) |
+| **macOS (Apple Silicon)** | DMG | [MDDownloadManager-0.1.0-arm64.dmg](https://github.com/mjdelro/md-download-manager/releases/latest/download/MDDownloadManager-0.1.0-arm64.dmg) |
+| **Firefox / Chrome** | Extension (`.xpi` / unpacked) | [md-download-manager-0.1.0.xpi](https://github.com/mjdelro/md-download-manager/releases/latest/download/md-download-manager-0.1.0.xpi) |
+
+Browse all versions on the [Releases page](https://github.com/mjdelro/md-download-manager/releases).
+
+> **Linux AppImage quick start:**
+> ```bash
+> chmod +x MDDownloadManager-0.1.0-x86_64.AppImage
+> ./MDDownloadManager-0.1.0-x86_64.AppImage
+> ```
+
+---
+
+## Features
+
+- **Adaptive multi-connection HTTP/HTTPS engine (`md-core`)**
+  - Probes servers with `HEAD` (falling back to `GET Range: bytes=0-0`), captures `ETag`/`Last-Modified`, and enforces `If-Range` integrity checks.
+  - **Marginal-gain ramp-up** opens additional connections only while aggregate throughput improves (no blind static connection bursting).
+  - **Dynamic work-stealing** bisects the slowest/largest active segment to eliminate tail stalls.
+  - **Stall detector & timeouts:** 15s connect timeout, 20s per-chunk read timeout, and automatic work-stealing when a worker crawls below 15% of median active speed.
+  - **Per-host `429`/`503` backoff** persisted in SQLite with TTL.
+  - **Positional single-file writes** with 256 KiB per-worker write coalescing (no post-download merge step).
+  - **HTTP/2 adaptive windowing** (2 MB initial stream window, 8 MB connection window).
+- **Hardware-accelerated SHA-256 verification**
+  - Automatic file size, segment contiguity, and streaming SHA-256 check on completion (`sha2-asm`).
+  - Optional expected SHA-256 check when adding a download (supports raw hex or `sha256:` prefix) and one-click **Copy Hash**.
+- **HLS (`.m3u8`) downloading**
+  - Resolves master playlists (highest bandwidth), downloads up to 8 non-DRM segments concurrently, and losslessly remuxes to `.mp4` with `ffmpeg` when available (otherwise saves `.ts`).
+- **Auto-categorization & single-queue workflow**
+  - Automatically organizes files into `Compressed`, `Documents`, `Music`, `Programs`, `Video`, and root (`General`) folders.
+  - Search bar, column sorting (`Name`, `Type`, `Date Added`), **Clear Done** (keeps files on disk), **Batch** link import (supports numeric ranges like `file[01-10].zip`), **Refresh URL**, and **Redownload** with Overwrite/Rename protection.
+- **Native GPU-accelerated UI (`md-gui`, Slint)**
+  - Dark theme, live proportional segment map, hover-only row actions, double-click to open file, right-click context menu, global speed limiter, clipboard URL auto-fill, OS notifications, and Linux DBus system tray (`ksni`) with close-to-tray when active.
+- **Shared Chrome & Firefox extension (`extension/`)**
+  - Intercepts attachment links, direct media navigations (`.mp3`, `.wav`, `.mp4`, etc.), and downloadable clicks **before** the browser download manager sees them (using `webRequestBlocking` in Firefox) with an in-page confirmation banner.
+  - Floating **`↓ Download`** overlay button on `<video>` and `<audio>` elements.
+  - Built-in media sniffer listing downloadable files/streams on the active tab in the popup.
+
+---
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+N` | Open **Add URL** dialog (auto-fills clipboard URL if present) |
+| `Space` | Pause / Resume selected download |
+| `Delete` | Remove selected download from list (keeps file on disk) |
+| `Esc` | Close active modal or context menu |
+
+---
+
+## Browser Extension Setup
+
+The desktop app exposes a loopback API on `http://127.0.0.1:15151`.
+
+### Firefox (121+)
+1. Open `about:debugging#/runtime/this-firefox`.
+2. Click **Load Temporary Add-on…** and select `extension/manifest.json` (or the `.xpi` from Releases).
+
+### Chrome / Edge / Brave
+1. Open `chrome://extensions` and enable **Developer mode**.
+2. Click **Load unpacked** and select the `extension/` folder.
+
+---
+
+## Build from Source
+
+Requires Rust 1.85+ (edition 2024).
+
+```bash
+git clone https://github.com/mjdelro/md-download-manager.git
+cd md-download-manager
+
+# Run tests
+cargo test --workspace
+
+# Run desktop app
+cargo run -p md-gui
+
+# Build optimized release binary
+cargo build --release -p md-gui
+```
+
+### Packaging
+
+- **Linux AppImage:** `./packaging/linux/build-appimage.sh`
+- **macOS DMG (on macOS):** `./packaging/macos/build-dmg.sh`
+- **Windows MSI (on Windows with WiX v4):** `.\packaging\windows\build-msi.ps1 -Version 0.1.0`
+
+Pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds and publishes the Linux AppImage, macOS DMG, Windows MSI, and browser extension `.xpi` to GitHub Releases.
+
+---
+
+## Project Layout
+
+```text
+crates/
+  md-core/    Adaptive HTTP engine, HLS downloader, SQLite store, verifier, loopback API
+  md-gui/     Native Slint desktop app, tray icon, OS notifications, file manager integration
+extension/    Shared Chrome & Firefox Manifest V3 extension
+packaging/    Linux AppImage, macOS DMG, and Windows WiX v4 MSI scripts
+assets/       Application logos and icons (PNG, SVG, ICO)
+```
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).
