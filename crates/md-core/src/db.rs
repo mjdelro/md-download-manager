@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -100,6 +101,11 @@ impl Database {
                 effective_max_connections INTEGER NOT NULL,
                 last_backoff_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS category_extensions (
+                category TEXT PRIMARY KEY,
+                extensions_json TEXT NOT NULL
             );",
         )?;
 
@@ -316,6 +322,39 @@ impl Database {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let count = conn.execute("DELETE FROM downloads WHERE status = 'completed'", [])?;
         Ok(count)
+    }
+
+    pub fn load_category_extensions(&self) -> Result<HashMap<Category, Vec<String>>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT category, extensions_json FROM category_extensions",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let cat_str: String = row.get(0)?;
+            let json: String = row.get(1)?;
+            Ok((cat_str, json))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (cat_str, json) = row?;
+            let cat = Category::parse(&cat_str);
+            if let Ok(exts) = serde_json::from_str::<Vec<String>>(&json) {
+                map.insert(cat, exts);
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn save_category_extensions(&self, category: Category, exts: &[String]) -> Result<()> {
+        let json = serde_json::to_string(exts).unwrap_or_else(|_| "[]".to_string());
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO category_extensions (category, extensions_json)
+             VALUES (?1, ?2)
+             ON CONFLICT(category) DO UPDATE SET extensions_json = excluded.extensions_json",
+            params![category.as_str(), json],
+        )?;
+        Ok(())
     }
 
     pub fn delete_download(&self, id: &str) -> Result<()> {

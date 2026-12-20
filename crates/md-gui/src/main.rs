@@ -301,6 +301,131 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // Category right-click context menu & pill-based Extension Editor
+    let cat_ext_draft: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    {
+        let default_dir = default_save_dir.clone();
+        ui.on_cat_open_folder(move |cat_key| {
+            let cat = Category::parse(cat_key.as_str());
+            let dir = cat.save_dir_for(&default_dir);
+            let _ = std::fs::create_dir_all(&dir);
+            platform::open_directory(&dir);
+        });
+    }
+    {
+        let mgr_clone = mgr.clone();
+        let ui_weak = ui.as_weak();
+        let draft = Arc::clone(&cat_ext_draft);
+        ui.on_cat_open_extensions(move |cat_key| {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let cat = Category::parse(cat_key.as_str());
+            let exts = mgr_clone.get_category_extensions(cat);
+            *draft.lock().unwrap() = exts.clone();
+            ui.set_cat_ext_key(cat_key);
+            ui.set_cat_ext_title(SharedString::from(cat.display_name()));
+            ui.set_cat_ext_input(SharedString::from(""));
+            push_pill_rows(&ui, &exts);
+            ui.set_show_cat_ext_dialog(true);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let draft = Arc::clone(&cat_ext_draft);
+        ui.on_cat_ext_commit(move |raw| {
+            let s = raw.to_string();
+            if !s.contains(' ') && !s.contains(',') && !s.contains(';') {
+                return;
+            }
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let parts: Vec<&str> = s.split(|c| c == ' ' || c == ',' || c == ';').collect();
+            let trailing = if s.ends_with(' ') || s.ends_with(',') || s.ends_with(';') {
+                ""
+            } else {
+                parts.last().copied().unwrap_or("")
+            };
+            let complete_count = if trailing.is_empty() {
+                parts.len()
+            } else {
+                parts.len().saturating_sub(1)
+            };
+
+            let mut list = draft.lock().unwrap();
+            for p in &parts[..complete_count] {
+                if let Some(ext) = Category::normalize_extension(p) {
+                    if !list.contains(&ext) {
+                        list.push(ext);
+                    }
+                }
+            }
+            push_pill_rows(&ui, &list);
+            ui.set_cat_ext_input(SharedString::from(trailing));
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let draft = Arc::clone(&cat_ext_draft);
+        ui.on_cat_ext_remove(move |ext| {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let target = ext.to_string();
+            let mut list = draft.lock().unwrap();
+            list.retain(|e| e != &target);
+            push_pill_rows(&ui, &list);
+        });
+    }
+    {
+        let mgr_clone = mgr.clone();
+        let ui_weak = ui.as_weak();
+        let draft = Arc::clone(&cat_ext_draft);
+        ui.on_cat_ext_save(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let cat = Category::parse(ui.get_cat_ext_key().as_str());
+            let mut list = draft.lock().unwrap().clone();
+            let leftover = ui.get_cat_ext_input().to_string();
+            for part in leftover.split(|c| c == ' ' || c == ',' || c == ';') {
+                if let Some(ext) = Category::normalize_extension(part) {
+                    if !list.contains(&ext) {
+                        list.push(ext);
+                    }
+                }
+            }
+            let _ = mgr_clone.set_category_extensions(cat, list);
+            ui.set_cat_ext_input(SharedString::from(""));
+            ui.set_show_cat_ext_dialog(false);
+        });
+    }
+    {
+        let mgr_clone = mgr.clone();
+        let ui_weak = ui.as_weak();
+        let snaps_cache = Arc::clone(&latest_snapshots);
+        let models_c = models.clone();
+        let rt = Arc::clone(&runtime);
+        ui.on_cat_delete(move |cat_key, delete_files| {
+            let cat = Category::parse(cat_key.as_str());
+            {
+                let mut snaps = snaps_cache.lock().unwrap();
+                snaps.retain(|s| s.category != cat);
+                if let Some(ui) = ui_weak.upgrade() {
+                    let sel = ui.get_selected_id().to_string();
+                    if !snaps.iter().any(|s| s.id == sel) {
+                        ui.set_selected_id(SharedString::from(""));
+                    }
+                    refresh_ui(&ui, &models_c, &snaps);
+                }
+            }
+            let _guard = rt.enter();
+            let _ = mgr_clone.delete_category(cat, delete_files);
+        });
+    }
+
     // Copy full SHA-256
     {
         let ui_weak = ui.as_weak();
@@ -1074,6 +1199,18 @@ fn format_bytes(bytes: u64) -> String {
 
 fn format_speed(bps: u64) -> String {
     format!("{}/s", format_bytes(bps))
+}
+
+fn push_pill_rows(ui: &MainWindow, exts: &[String]) {
+    let rows: Vec<ModelRc<SharedString>> = exts
+        .chunks(6)
+        .map(|chunk| {
+            let items: Vec<SharedString> =
+                chunk.iter().map(|s| SharedString::from(s.as_str())).collect();
+            ModelRc::from(Rc::new(VecModel::from(items)))
+        })
+        .collect();
+    ui.set_cat_ext_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
 }
 
 fn format_eta(secs: Option<u64>) -> String {

@@ -49,6 +49,7 @@ pub struct DownloadManager {
     snapshots_tx: watch::Sender<Vec<DownloadSnapshot>>,
     snapshots_map: Arc<Mutex<HashMap<String, DownloadSnapshot>>>,
     queues_cache: Arc<Mutex<Vec<QueueRecord>>>,
+    category_extensions: Arc<Mutex<HashMap<Category, Vec<String>>>>,
 }
 
 impl DownloadManager {
@@ -66,6 +67,7 @@ impl DownloadManager {
         db.recover_interrupted()?;
 
         let initial_queues = db.list_queues()?;
+        let initial_cat_exts = db.load_category_extensions().unwrap_or_default();
         let initial_snapshots: Vec<DownloadSnapshot> = db
             .list_downloads()?
             .into_iter()
@@ -88,7 +90,43 @@ impl DownloadManager {
             snapshots_tx,
             snapshots_map: Arc::new(Mutex::new(map)),
             queues_cache: Arc::new(Mutex::new(initial_queues)),
+            category_extensions: Arc::new(Mutex::new(initial_cat_exts)),
         })
+    }
+
+    pub fn get_category_extensions(&self, category: Category) -> Vec<String> {
+        let guard = self.category_extensions.lock().expect("cat_exts mutex poisoned");
+        if let Some(list) = guard.get(&category) {
+            list.clone()
+        } else {
+            category
+                .default_extensions()
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        }
+    }
+
+    pub fn set_category_extensions(&self, category: Category, exts: Vec<String>) -> Result<()> {
+        let mut normalized = Vec::new();
+        for raw in exts {
+            if let Some(ext) = Category::normalize_extension(&raw) {
+                if !normalized.contains(&ext) {
+                    normalized.push(ext);
+                }
+            }
+        }
+        self.db.save_category_extensions(category, &normalized)?;
+        self.category_extensions
+            .lock()
+            .expect("cat_exts mutex poisoned")
+            .insert(category, normalized);
+        Ok(())
+    }
+
+    pub fn categorize_filename(&self, filename: &str) -> Category {
+        let guard = self.category_extensions.lock().expect("cat_exts mutex poisoned");
+        Category::from_filename_with_map(filename, &guard)
     }
 
     pub fn set_speed_limit_bps(&self, limit_bps: Option<u64>) {
@@ -126,7 +164,7 @@ impl DownloadManager {
             .filename
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| infer_filename(&req.url, None));
-        let category = Category::from_filename(&raw_filename);
+        let category = self.categorize_filename(&raw_filename);
         let save_dir = category.save_dir_for(&req.save_dir);
         let filename = resolve_unique_filename(&save_dir, &raw_filename);
 
@@ -454,6 +492,21 @@ impl DownloadManager {
             let _ = self.snapshots_tx.send(list);
         }
         Ok(removed)
+    }
+
+    /// Delete all download records in a category, optionally removing their files on disk.
+    pub fn delete_category(&self, category: Category, delete_files: bool) -> Result<usize> {
+        let targets: Vec<DownloadRecord> = self
+            .db
+            .list_downloads()?
+            .into_iter()
+            .filter(|d| d.category == category)
+            .collect();
+        let count = targets.len();
+        for dl in targets {
+            let _ = self.remove_download(&dl.id, delete_files);
+        }
+        Ok(count)
     }
 
     /// Update an expired/signed URL while preserving existing segments and partial file on disk.

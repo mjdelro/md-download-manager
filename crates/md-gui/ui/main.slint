@@ -48,6 +48,7 @@ component NavItem inherits Rectangle {
     in property <int> count;
     in property <bool> active;
     callback clicked;
+    callback right-clicked(length, length);
 
     height: 30px;
     border-radius: 6px;
@@ -86,6 +87,11 @@ component NavItem inherits Rectangle {
     touch := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.up && event.button == PointerEventButton.right {
+                root.right-clicked(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
     }
 }
 
@@ -288,6 +294,20 @@ export component MainWindow inherits Window {
     in-out property <length> context-y: 0px;
     in-out property <string> context-id: "";
 
+    // Category right-click context menu state
+    in-out property <bool> show-cat-menu: false;
+    in-out property <length> cat-menu-x: 0px;
+    in-out property <length> cat-menu-y: 0px;
+    in-out property <string> cat-menu-key: "";
+    in-out property <string> cat-menu-label: "";
+
+    // Edit Category Extensions modal state (pills grouped in rows for clean wrapping)
+    in-out property <bool> show-cat-ext-dialog: false;
+    in-out property <string> cat-ext-key: "";
+    in-out property <string> cat-ext-title: "";
+    in property <[[string]]> cat-ext-rows;
+    in-out property <string> cat-ext-input: "";
+
     callback filter-changed(string);
     callback search-changed(string);
     callback sort-changed(string);
@@ -310,6 +330,12 @@ export component MainWindow inherits Window {
     callback copy-sha256();
     callback speed-limit-changed(int);
     callback autostart-toggled(bool);
+    callback cat-open-folder(string);
+    callback cat-open-extensions(string);
+    callback cat-ext-commit(string);
+    callback cat-ext-remove(string);
+    callback cat-ext-save();
+    callback cat-delete(string, bool); // (category_key, delete_files)
     callback pick-folder();
     callback submit-download();
 
@@ -318,6 +344,14 @@ export component MainWindow inherits Window {
             if event.text == Key.Escape {
                 if root.show-add-menu {
                     root.show-add-menu = false;
+                    return accept;
+                }
+                if root.show-cat-menu {
+                    root.show-cat-menu = false;
+                    return accept;
+                }
+                if root.show-cat-ext-dialog {
+                    root.show-cat-ext-dialog = false;
                     return accept;
                 }
                 if root.show-context-menu {
@@ -570,36 +604,90 @@ export component MainWindow inherits Window {
                             count: root.cat-compressed;
                             active: root.active-filter == "cat:compressed";
                             clicked => { root.filter-changed("cat:compressed"); }
+                            right-clicked(x, y) => {
+                                root.show-context-menu = false;
+                                root.show-add-menu = false;
+                                root.cat-menu-key = "compressed";
+                                root.cat-menu-label = "Compressed";
+                                root.cat-menu-x = clamp(x, 8px, root.width - 178px);
+                                root.cat-menu-y = clamp(y, 8px, root.height - 144px);
+                                root.show-cat-menu = true;
+                            }
                         }
                         NavItem {
                             label: "Documents";
                             count: root.cat-documents;
                             active: root.active-filter == "cat:documents";
                             clicked => { root.filter-changed("cat:documents"); }
+                            right-clicked(x, y) => {
+                                root.show-context-menu = false;
+                                root.show-add-menu = false;
+                                root.cat-menu-key = "documents";
+                                root.cat-menu-label = "Documents";
+                                root.cat-menu-x = clamp(x, 8px, root.width - 178px);
+                                root.cat-menu-y = clamp(y, 8px, root.height - 144px);
+                                root.show-cat-menu = true;
+                            }
                         }
                         NavItem {
                             label: "Music";
                             count: root.cat-music;
                             active: root.active-filter == "cat:music";
                             clicked => { root.filter-changed("cat:music"); }
+                            right-clicked(x, y) => {
+                                root.show-context-menu = false;
+                                root.show-add-menu = false;
+                                root.cat-menu-key = "music";
+                                root.cat-menu-label = "Music";
+                                root.cat-menu-x = clamp(x, 8px, root.width - 178px);
+                                root.cat-menu-y = clamp(y, 8px, root.height - 144px);
+                                root.show-cat-menu = true;
+                            }
                         }
                         NavItem {
                             label: "Programs";
                             count: root.cat-programs;
                             active: root.active-filter == "cat:programs";
                             clicked => { root.filter-changed("cat:programs"); }
+                            right-clicked(x, y) => {
+                                root.show-context-menu = false;
+                                root.show-add-menu = false;
+                                root.cat-menu-key = "programs";
+                                root.cat-menu-label = "Programs";
+                                root.cat-menu-x = clamp(x, 8px, root.width - 178px);
+                                root.cat-menu-y = clamp(y, 8px, root.height - 144px);
+                                root.show-cat-menu = true;
+                            }
                         }
                         NavItem {
                             label: "Video";
                             count: root.cat-video;
                             active: root.active-filter == "cat:video";
                             clicked => { root.filter-changed("cat:video"); }
+                            right-clicked(x, y) => {
+                                root.show-context-menu = false;
+                                root.show-add-menu = false;
+                                root.cat-menu-key = "video";
+                                root.cat-menu-label = "Video";
+                                root.cat-menu-x = clamp(x, 8px, root.width - 178px);
+                                root.cat-menu-y = clamp(y, 8px, root.height - 144px);
+                                root.show-cat-menu = true;
+                            }
                         }
                         NavItem {
                             label: "General";
                             count: root.cat-general;
                             active: root.active-filter == "cat:general";
                             clicked => { root.filter-changed("cat:general"); }
+                            right-clicked(x, y) => {
+                                root.show-context-menu = false;
+                                root.show-add-menu = false;
+                                root.cat-menu-key = "general";
+                                root.cat-menu-label = "General";
+                                root.cat-menu-x = clamp(x, 8px, root.width - 178px);
+                                root.cat-menu-y = clamp(y, 8px, root.height - 144px);
+                                root.show-cat-menu = true;
+                            }
                         }
 
                         Rectangle { vertical-stretch: 1; }
@@ -1129,6 +1217,201 @@ export component MainWindow inherits Window {
                             root.show-add-menu = false;
                             root.batch-error = "";
                             root.show-batch-dialog = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Category right-click context menu overlay
+        if root.show-cat-menu: Rectangle {
+            background: transparent;
+            TouchArea {
+                clicked => { root.show-cat-menu = false; }
+            }
+
+            Rectangle {
+                x: root.cat-menu-x;
+                y: root.cat-menu-y;
+                width: 170px;
+                height: 132px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Palette.border;
+                background: #1c2029;
+                drop-shadow-blur: 16px;
+                drop-shadow-color: #000000aa;
+
+                VerticalLayout {
+                    padding: 5px;
+                    spacing: 1px;
+
+                    ContextMenuItem {
+                        label: "Open Folder";
+                        clicked => {
+                            root.show-cat-menu = false;
+                            root.cat-open-folder(root.cat-menu-key);
+                        }
+                    }
+                    ContextMenuItem {
+                        label: "Edit Extensions…";
+                        clicked => {
+                            root.show-cat-menu = false;
+                            root.cat-open-extensions(root.cat-menu-key);
+                        }
+                    }
+                    ContextMenuItem {
+                        label: "Delete";
+                        tint: Palette.danger;
+                        clicked => {
+                            root.show-cat-menu = false;
+                            root.cat-delete(root.cat-menu-key, false);
+                        }
+                    }
+                    ContextMenuItem {
+                        label: "Delete Files";
+                        tint: Palette.danger;
+                        clicked => {
+                            root.show-cat-menu = false;
+                            root.cat-delete(root.cat-menu-key, true);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Edit Category Extensions Modal (interactive pill box)
+        if root.show-cat-ext-dialog: Rectangle {
+            background: #00000099;
+            TouchArea {}
+
+            Rectangle {
+                width: 500px;
+                height: 310px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Palette.border;
+                background: Palette.surface;
+
+                VerticalLayout {
+                    padding: 22px;
+                    spacing: 12px;
+
+                    Text {
+                        text: "Edit Extensions — " + root.cat-ext-title;
+                        color: Palette.text;
+                        font-size: 16px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "Type an extension and press Space (or Enter) to add a pill. Click a pill to remove it.";
+                        color: Palette.text-muted;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+
+                    // Combined pill container + inline text input
+                    Rectangle {
+                        vertical-stretch: 1;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: ext-input.has-focus ? Palette.accent : Palette.border;
+                        background: Palette.bg;
+                        clip: true;
+
+                        TouchArea {
+                            clicked => { ext-input.focus(); }
+                        }
+
+                        ScrollView {
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 7px;
+
+                                for row in root.cat-ext-rows: HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: start;
+
+                                    for ext in row: Rectangle {
+                                        height: 26px;
+                                        border-radius: 13px;
+                                        border-width: 1px;
+                                        border-color: pill-touch.has-hover ? Palette.danger : #344157;
+                                        background: pill-touch.has-hover ? #3b1c22 : #20293a;
+
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 9px;
+                                            spacing: 5px;
+                                            Text {
+                                                text: "." + ext;
+                                                color: pill-touch.has-hover ? Palette.danger : Palette.text;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                text: "×";
+                                                color: pill-touch.has-hover ? Palette.danger : Palette.text-muted;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        pill-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.cat-ext-remove(ext); }
+                                        }
+                                    }
+                                }
+
+                                // Inline input inside the same pill box
+                                Rectangle {
+                                    height: 28px;
+                                    background: transparent;
+
+                                    if root.cat-ext-input == "": Text {
+                                        x: 4px;
+                                        text: "Type extension and press Space…";
+                                        color: #5c6578;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+
+                                    ext-input := TextInput {
+                                        x: 4px;
+                                        width: parent.width - 8px;
+                                        height: parent.height;
+                                        color: Palette.text;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        text <=> root.cat-ext-input;
+                                        edited => {
+                                            root.cat-ext-commit(self.text);
+                                        }
+                                        accepted => {
+                                            root.cat-ext-commit(self.text + " ");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 10px;
+                        Button {
+                            text: "Cancel";
+                            clicked => { root.show-cat-ext-dialog = false; }
+                        }
+                        Button {
+                            text: "Save";
+                            primary: true;
+                            clicked => { root.cat-ext-save(); }
                         }
                     }
                 }
