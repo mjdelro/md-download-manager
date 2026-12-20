@@ -49,10 +49,10 @@ global Palette {
     out property <color> border: dark ? #3a3d45 : #d0c8b6;
     out property <color> text: dark ? #dcdad5 : #232528;
     out property <color> text-muted: dark ? #8a8d94 : #66635c;
-    out property <color> accent: dark ? #6c9ed4 : #265c99;
-    out property <color> accent-hover: dark ? #8cb6e3 : #1d4a7d;
+    out property <color> accent: dark ? #6bb38a : #266e49;
+    out property <color> accent-hover: dark ? #86cca3 : #1c5939;
     out property <color> accent-text: dark ? #1c1d20 : #f6f2e9;
-    out property <color> accent-bg: dark ? #273242 : #dce6f2;
+    out property <color> accent-bg: dark ? #6bb38a22 : #266e491c;
     out property <color> success: dark ? #6bb38a : #266e49;
     out property <color> success-bg: dark ? #6bb38a22 : #266e491c;
     out property <color> warning: dark ? #d4b05c : #855e0a;
@@ -242,7 +242,7 @@ component ContextMenuItem inherits Rectangle {
 }
 
 export component MainWindow inherits Window {
-    title: "MD Download Manager 0.2.4 BETA";
+    title: "MD Download Manager 0.2.5 BETA";
     default-font-family: "Source Code Pro";
     icon: @image-url("../../../assets/logo-64.png");
     preferred-width: 1080px;
@@ -258,6 +258,7 @@ export component MainWindow inherits Window {
     in-out property <string> sort-by: "date"; // "name" | "type" | "date"
     in-out property <bool> sort-asc: false;
     in-out property <string> selected-id: "";
+    in-out property <length> drawer-height: 200px;
     in property <string> selected-filename: "";
     in property <string> selected-error: "";
     in property <string> selected-verify-label: "";
@@ -348,7 +349,7 @@ export component MainWindow inherits Window {
     in-out property <bool> update-ready: false;
     in-out property <float> update-progress: 0.0;
     in property <string> update-sidebar-label: "Checking updates…";
-    in property <string> update-current-version: "0.2.4-beta";
+    in property <string> update-current-version: "0.2.5-beta";
     in property <string> update-latest-version: "";
     in property <string> update-asset-name: "";
     in property <string> update-asset-size: "";
@@ -1157,17 +1158,46 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        // Bottom Segment Map / Per-Segment Stats drawer
+                        // Bottom Segment Map / Per-Segment Stats drawer (drag top edge to resize)
                         if root.selected-id != "": Rectangle {
-                            height: 158px;
+                            height: root.drawer-height;
                             min-width: 0px;
                             clip: true;
                             background: Palette.surface;
 
+                            // Top resize divider with visual grip pill
                             Rectangle {
                                 y: 0;
-                                height: 1px;
-                                background: Palette.border;
+                                height: 8px;
+                                background: transparent;
+
+                                Rectangle {
+                                    y: 0;
+                                    height: (resize-touch.has-hover || resize-touch.pressed) ? 2px : 1px;
+                                    background: (resize-touch.has-hover || resize-touch.pressed) ? Palette.accent : Palette.border;
+                                }
+
+                                Rectangle {
+                                    width: 36px;
+                                    height: 3px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: 3px;
+                                    border-radius: 2px;
+                                    background: (resize-touch.has-hover || resize-touch.pressed) ? Palette.accent : Palette.border;
+                                }
+
+                                resize-touch := TouchArea {
+                                    mouse-cursor: row-resize;
+                                    moved => {
+                                        if self.pressed {
+                                            root.drawer-height = clamp(
+                                                root.drawer-height - (self.mouse-y - self.pressed-y),
+                                                110px,
+                                                max(160px, root.height - 200px)
+                                            );
+                                        }
+                                    }
+                                }
                             }
 
                             VerticalLayout {
