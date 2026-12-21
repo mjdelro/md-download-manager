@@ -2990,11 +2990,12 @@ dependencies = [
 
 [[package]]
 name = "md-core"
-version = "0.2.7-beta"
+version = "0.2.8-beta"
 dependencies = [
  "axum",
  "chrono",
  "futures-util",
+ "libc",
  "md-5",
  "reqwest",
  "rusqlite",
@@ -3013,7 +3014,7 @@ dependencies = [
 
 [[package]]
 name = "md-gui"
-version = "0.2.7-beta"
+version = "0.2.8-beta"
 dependencies = [
  "arboard",
  "chrono",

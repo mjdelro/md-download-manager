@@ -98,22 +98,20 @@ pub fn check_segments_contiguous(segments: &[SegmentRecord], expected_total: Opt
             if seg.cursor_byte != end {
                 return false;
             }
-            if let Some(p) = prev_end {
-                if seg.start_byte != p {
+            if let Some(p) = prev_end
+                && seg.start_byte != p {
                     return false;
                 }
-            }
             prev_end = Some(end);
         } else if sorted.len() > 1 {
             return false;
         }
     }
 
-    if let (Some(total), Some(end)) = (expected_total, prev_end) {
-        if end != total {
+    if let (Some(total), Some(end)) = (expected_total, prev_end)
+        && end != total {
             return false;
         }
-    }
     true
 }
 

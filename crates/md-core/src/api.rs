@@ -2,9 +2,10 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::extract::{Path, Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -89,8 +90,33 @@ pub fn build_router_with_show(
         .route("/downloads/{id}/resume", post(handle_resume))
         .route("/downloads/{id}/verify", post(handle_verify))
         .route("/downloads/{id}", delete(handle_remove))
+        .layer(middleware::from_fn(reject_untrusted_origins))
         .layer(cors)
         .with_state(state)
+}
+
+/// Block cross-origin CSRF requests from arbitrary web pages to `127.0.0.1:15151`.
+/// Allows browser extension origins, loopback origins, and native/CLI requests without `Origin`.
+async fn reject_untrusted_origins(req: Request, next: Next) -> Response {
+    if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let lower = origin.to_ascii_lowercase();
+        let allowed = lower.starts_with("moz-extension://")
+            || lower.starts_with("chrome-extension://")
+            || lower.starts_with("extension://")
+            || lower.starts_with("http://127.0.0.1")
+            || lower.starts_with("http://localhost");
+        if !allowed {
+            warn!("blocked cross-origin API request from untrusted origin: {origin}");
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ErrorBody {
+                    error: "untrusted origin".to_string(),
+                }),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
 }
 
 /// Bind and serve the loopback browser extension API on `127.0.0.1:<port>`.
@@ -261,14 +287,13 @@ async fn handle_remove(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     // Only stop active transfer and delete DB row (keep file on disk by default).
-    if let Ok(Some(rec)) = state.manager.database().get_download(&id) {
-        if matches!(
+    if let Ok(Some(rec)) = state.manager.database().get_download(&id)
+        && matches!(
             rec.status,
             DownloadStatus::Probing | DownloadStatus::Downloading
         ) {
             let _ = state.manager.pause_download(&id);
         }
-    }
     match state.manager.remove_download(&id, false) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (

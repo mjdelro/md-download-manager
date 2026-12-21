@@ -25,6 +25,7 @@ pub fn is_hls_url(url: &str) -> bool {
 /// Download a non-DRM HLS (`.m3u8`) playlist into a single output file.
 /// Remuxes to `.mp4` with `ffmpeg -c copy` if `ffmpeg` is available on `PATH`,
 /// otherwise keeps the concatenated MPEG-TS stream cleanly.
+#[allow(clippy::result_large_err)]
 pub async fn run_hls_download<F>(
     client: Client,
     mut record: DownloadRecord,
@@ -257,16 +258,13 @@ async fn resolve_media_playlist(
                     .find_map(|p| p.trim().strip_prefix("BANDWIDTH="))
                     .and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or(0);
-                if let Some(next) = lines.get(i + 1) {
-                    if !next.is_empty() && !next.starts_with('#') {
-                        if let Ok(resolved) = base.join(next) {
-                            if bw >= best_bw || best_url.is_none() {
+                if let Some(next) = lines.get(i + 1)
+                    && !next.is_empty() && !next.starts_with('#')
+                        && let Ok(resolved) = base.join(next)
+                            && (bw >= best_bw || best_url.is_none()) {
                                 best_bw = bw;
                                 best_url = Some(resolved.to_string());
                             }
-                        }
-                    }
-                }
             }
             i += 1;
         }
@@ -275,10 +273,28 @@ async fn resolve_media_playlist(
         }
     }
 
-    // Media playlist: collect all segment URIs.
+    // Media playlist: collect optional EXT-X-MAP init segment (fMP4 HLS) + all segment URIs.
     let mut segments = Vec::new();
     for line in lines {
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
+            if let Some(pos) = rest.find("URI=") {
+                let raw_uri = &rest[pos + 4..];
+                let uri = if let Some(stripped) = raw_uri.strip_prefix('"') {
+                    stripped.split('"').next().unwrap_or("")
+                } else {
+                    raw_uri.split(',').next().unwrap_or("")
+                };
+                if !uri.is_empty()
+                    && let Ok(resolved) = base.join(uri) {
+                        segments.push(resolved.to_string());
+                    }
+            }
+            continue;
+        }
+        if line.starts_with('#') {
             continue;
         }
         if let Ok(resolved) = base.join(line) {
@@ -304,9 +320,14 @@ async fn fetch_segment_with_retry(
                 let bytes = resp.bytes().await?;
                 return Ok(bytes.to_vec());
             }
-            Ok(resp) if attempt < max_retries && resp.status().is_server_error() => {
+            Ok(resp)
+                if attempt < max_retries
+                    && (resp.status().is_server_error()
+                        || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        || resp.status() == reqwest::StatusCode::FORBIDDEN) =>
+            {
                 attempt += 1;
-                tokio::time::sleep(Duration::from_millis(250 * attempt as u64)).await;
+                tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
             }
             Ok(resp) => {
                 return Err(CoreError::HttpStatus {

@@ -21,11 +21,10 @@ pub struct Database {
 
 impl Database {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        if let Some(parent) = path.as_ref().parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = path.as_ref().parent()
+            && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
-        }
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -580,12 +579,11 @@ impl Database {
             })
             .optional()?;
 
-        if let Some(ref l) = limit {
-            if l.expires_at < Utc::now() {
+        if let Some(ref l) = limit
+            && l.expires_at < Utc::now() {
                 conn.execute("DELETE FROM host_limits WHERE host = ?1", params![host])?;
                 return Ok(None);
             }
-        }
         Ok(limit)
     }
 

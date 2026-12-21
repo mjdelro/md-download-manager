@@ -251,6 +251,26 @@ pub struct EngineOutput {
     pub rate_limited_count: u32,
 }
 
+fn hosts_share_cookie_scope(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (Url::parse(a), Url::parse(b)) else {
+        return false;
+    };
+    let (Some(ha), Some(hb)) = (ua.host_str(), ub.host_str()) else {
+        return false;
+    };
+    let ha = ha.to_ascii_lowercase();
+    let hb = hb.to_ascii_lowercase();
+    if ha == hb {
+        return true;
+    }
+    let parts_a: Vec<&str> = ha.split('.').collect();
+    let parts_b: Vec<&str> = hb.split('.').collect();
+    if parts_a.len() >= 2 && parts_b.len() >= 2 {
+        return parts_a[parts_a.len() - 2..] == parts_b[parts_b.len() - 2..];
+    }
+    false
+}
+
 pub(crate) fn apply_request_headers(
     mut req: RequestBuilder,
     headers: &RequestHeaders,
@@ -261,27 +281,24 @@ pub(crate) fn apply_request_headers(
         let trimmed = r.trim();
         if !trimmed.is_empty() {
             req = req.header(REFERER, trimmed);
-            if let Ok(parsed) = Url::parse(trimmed) {
-                if let Some(host) = parsed.host_str() {
+            if let Ok(parsed) = Url::parse(trimmed)
+                && let Some(host) = parsed.host_str() {
                     let origin = match parsed.port() {
                         Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
                         None => format!("{}://{host}", parsed.scheme()),
                     };
                     req = req.header(ORIGIN, origin);
                 }
-            }
         }
     }
-    if let Some(ref c) = headers.cookie {
-        if !c.trim().is_empty() {
+    if let Some(ref c) = headers.cookie
+        && !c.trim().is_empty() {
             req = req.header(COOKIE, c.trim());
         }
-    }
-    if let Some(ref ua) = headers.user_agent {
-        if !ua.trim().is_empty() {
+    if let Some(ref ua) = headers.user_agent
+        && !ua.trim().is_empty() {
             req = req.header(USER_AGENT, ua.trim());
         }
-    }
     req
 }
 
@@ -337,8 +354,8 @@ pub async fn probe_url_with_headers(
 ) -> Result<ProbeResult> {
     // Try HEAD first.
     let head_resp = apply_request_headers(client.head(url), req_headers).send().await;
-    if let Ok(resp) = head_resp {
-        if resp.status().is_success() {
+    if let Ok(resp) = head_resp
+        && resp.status().is_success() {
             let final_url = resp.url().to_string();
             let headers = resp.headers();
             let total_bytes = headers
@@ -367,7 +384,6 @@ pub async fn probe_url_with_headers(
                 });
             }
         }
-    }
 
     // Fallback: GET with Range: bytes=0-0 (handles servers/presigned URLs that reject HEAD).
     let range_resp = apply_request_headers(client.get(url).header(RANGE, "bytes=0-0"), req_headers)
@@ -452,15 +468,14 @@ pub fn infer_filename(url_str: &str, suggested: Option<&str>) -> String {
             return sanitized;
         }
     }
-    if let Ok(parsed) = Url::parse(url_str) {
-        if let Some(last) = parsed.path_segments().and_then(|s| s.last()) {
+    if let Ok(parsed) = Url::parse(url_str)
+        && let Some(last) = parsed.path_segments().and_then(|mut s| s.next_back()) {
             let decoded = url_decode_simple(last);
             let sanitized = sanitize_filename(&decoded);
             if !sanitized.is_empty() {
                 return sanitized;
             }
         }
-    }
     "download.bin".to_string()
 }
 
@@ -468,7 +483,7 @@ fn sanitize_filename(raw: &str) -> String {
     let base = raw
         .trim()
         .trim_matches('"')
-        .rsplit(|c| c == '/' || c == '\\')
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or(raw);
     base.chars()
@@ -488,15 +503,13 @@ fn url_decode_simple(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(b) = u8::from_str_radix(hex, 16) {
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(b) = u8::from_str_radix(hex, 16) {
                     out.push(b);
                     i += 3;
                     continue;
                 }
-            }
-        }
         out.push(bytes[i]);
         i += 1;
     }
@@ -578,6 +591,7 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
 pub async fn run_download<F, C>(
     client: Client,
     mut record: DownloadRecord,
@@ -593,7 +607,8 @@ where
     F: Fn(DownloadSnapshot) + Send + Sync + 'static,
     C: Fn(u64, Vec<SegmentRecord>) + Send + Sync + 'static,
 {
-    let req_headers = RequestHeaders {
+    let orig_url = record.url.clone();
+    let mut req_headers = RequestHeaders {
         referer: record.referer.clone(),
         cookie: record.cookie.clone(),
         user_agent: record.user_agent.clone(),
@@ -619,6 +634,25 @@ where
                     probed = Some((cand_url, probe));
                     break;
                 }
+                Err(CoreError::HttpStatus { status: 403, .. }) if req_headers.user_agent.is_some() => {
+                    // Some hosts reject spoofed browser User-Agents without matching TLS fingerprints
+                    // (e.g. bot/JA3 checks). Retry once using the engine's default User-Agent.
+                    debug!("403 with forwarded User-Agent on {cand_url}; retrying with default UA");
+                    let mut fallback_headers = req_headers.clone();
+                    fallback_headers.user_agent = None;
+                    match probe_url_with_headers(&client, &cand_url, &fallback_headers).await {
+                        Ok(probe) => {
+                            req_headers.user_agent = None;
+                            record.user_agent = None;
+                            probed = Some((cand_url, probe));
+                            break;
+                        }
+                        Err(err) => {
+                            warn!("probe fallback (default UA) failed for {cand_url}: {err}");
+                            last_err = Some(err);
+                        }
+                    }
+                }
                 Err(err) => {
                     warn!("probe failed for {cand_url}: {err}");
                     last_err = Some(err);
@@ -628,19 +662,23 @@ where
 
         match probed {
             Some((working_url, probe)) => {
-                // Guard against silently saving an HTML error/login page as a binary/media file
+                // Guard against silently saving an HTML/JSON/XML error page as a binary/media file
                 // (common on hosts like Gofile when auth cookies/referer are missing or expired).
-                let is_html = probe
+                let ct = probe
                     .content_type
                     .as_deref()
-                    .map(|ct| ct.trim().to_ascii_lowercase().starts_with("text/html"))
-                    .unwrap_or(false);
-                let expects_html = record.filename.to_ascii_lowercase().ends_with(".html")
-                    || record.filename.to_ascii_lowercase().ends_with(".htm");
-                if is_html && !expects_html {
-                    let err = CoreError::InvalidConfig(
-                        "Server returned an HTML page instead of the file (auth cookie or referer may be missing or expired).".to_string(),
-                    );
+                    .map(|c| c.split(';').next().unwrap_or(c).trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let lower_name = record.filename.to_ascii_lowercase();
+                let is_html = ct == "text/html";
+                let expects_html = lower_name.ends_with(".html") || lower_name.ends_with(".htm");
+                let is_json_or_xml =
+                    ct == "application/json" || ct == "application/xml" || ct == "text/xml";
+                let expects_data = lower_name.ends_with(".json") || lower_name.ends_with(".xml");
+                if (is_html && !expects_html) || (is_json_or_xml && !expects_data) {
+                    let err = CoreError::InvalidConfig(format!(
+                        "Server returned {ct} instead of the file (auth cookie or referer may be missing or expired)."
+                    ));
                     record.status = DownloadStatus::Failed;
                     record.error_message = Some(err.to_string());
                     return Err((err, record, existing_segments));
@@ -648,6 +686,10 @@ where
 
                 if working_url != record.url {
                     debug!("switched download {} to mirror {}", record.id, working_url);
+                    // Avoid leaking cookies from the original host onto an unrelated mirror host.
+                    if !hosts_share_cookie_scope(&orig_url, &working_url) {
+                        req_headers.cookie = None;
+                    }
                     record.url = working_url;
                 }
                 record.total_bytes = probe.total_bytes;
@@ -701,13 +743,21 @@ where
         return Err((CoreError::Io(err), record, existing_segments));
     }
 
-    let output_path = record.output_path();
+    // Write to `<filename>.mdpart` during transfer and atomically rename on completion.
+    // If resuming a legacy partial file already at `<filename>`, keep using it seamlessly.
+    let final_path = record.output_path();
+    let part_path = record.part_path();
+    let work_path = if !existing_segments.is_empty() && final_path.exists() && !part_path.exists() {
+        final_path.clone()
+    } else {
+        part_path.clone()
+    };
     let file = match OpenOptions::new()
         .create(true)
         .write(true)
         .read(true)
         .truncate(false)
-        .open(&output_path)
+        .open(&work_path)
     {
         Ok(f) => f,
         Err(err) => {
@@ -717,13 +767,12 @@ where
         }
     };
 
-    if let Some(total) = record.total_bytes {
-        if let Err(err) = file.set_len(total) {
+    if let Some(total) = record.total_bytes
+        && let Err(err) = file.set_len(total) {
             record.status = DownloadStatus::Failed;
             record.error_message = Some(err.to_string());
             return Err((CoreError::Io(err), record, existing_segments));
         }
-    }
 
     // Resume integrity fallback: when no ETag/Last-Modified validator is present,
     // verify an overlapping 4 KiB window on disk against the server before appending.
@@ -732,8 +781,7 @@ where
         && record.supports_range
         && record.etag.is_none()
         && record.last_modified.is_none()
-    {
-        if let Some(seg) = existing_segments
+        && let Some(seg) = existing_segments
             .iter()
             .find(|s| s.cursor_byte.saturating_sub(s.start_byte) >= 4096)
         {
@@ -741,16 +789,13 @@ where
             let check_start = check_end - 4096;
             if let Ok(matched) =
                 verify_overlap_window(&client, &record.url, &req_headers, &file, check_start, check_end).await
-            {
-                if !matched {
+                && !matched {
                     let err = CoreError::RemoteChanged;
                     record.status = DownloadStatus::Failed;
                     record.error_message = Some(err.to_string());
                     return Err((err, record, existing_segments));
                 }
-            }
         }
-    }
 
     let initial_segments: Vec<Arc<LiveSegment>> = if !existing_segments.is_empty() && record.supports_range {
         existing_segments
@@ -882,8 +927,8 @@ where
                         let can_dispatch_retry = retry_not_before
                             .map(|t| Instant::now() >= t)
                             .unwrap_or(true);
-                        if can_dispatch_retry && active < cap {
-                            if let Some(next) = queued_segments.pop() {
+                        if can_dispatch_retry && active < cap
+                            && let Some(next) = queued_segments.pop() {
                                 spawn_worker(
                                     client.clone(),
                                     record.url.clone(),
@@ -897,7 +942,6 @@ where
                                 );
                                 continue;
                             }
-                        }
                         if queued_segments.is_empty()
                             && can_split
                             && !shared.rate_limited.load(Ordering::Relaxed)
@@ -976,8 +1020,8 @@ where
                         speeds.sort_unstable();
                         let median = speeds[speeds.len() / 2];
                         let has_stall = speeds[0] < (median * 15 / 100);
-                        if has_stall {
-                            if let Some(stolen) = shared.steal_segment(min_split_size) {
+                        if has_stall
+                            && let Some(stolen) = shared.steal_segment(min_split_size) {
                                 debug!("stall-detector stole segment {} (min={} < 15% of median={})", stolen.id, speeds[0], median);
                                 spawn_worker(
                                     client.clone(),
@@ -992,7 +1036,6 @@ where
                                 );
                                 continue;
                             }
-                        }
                     }
                 }
 
@@ -1004,8 +1047,8 @@ where
                     Some(base) => (sample_bps - base) / base >= config.marginal_gain_threshold,
                 };
 
-                if should_ramp {
-                    if let Some(stolen) = shared.steal_segment(min_split_size) {
+                if should_ramp
+                    && let Some(stolen) = shared.steal_segment(min_split_size) {
                         prev_ramp_bps = Some(sample_bps);
                         debug!("adaptive ramp-up: opening worker {} (baseline {:.0} B/s, active={})", stolen.id, sample_bps, active + 1);
                         spawn_worker(
@@ -1020,7 +1063,6 @@ where
                             evt_tx.clone(),
                         );
                     }
-                }
             }
             _ = snap_tick.tick() => {
                 let now = Instant::now();
@@ -1128,10 +1170,18 @@ where
         if let Some(total) = record.total_bytes {
             record.downloaded_bytes = total;
         }
+        // Atomically move `.mdpart` to final filename before verification.
+        if work_path != final_path
+            && let Err(err) = std::fs::rename(&work_path, &final_path) {
+                record.status = DownloadStatus::Failed;
+                record.error_message = Some(format!("failed to finalize file: {err}"));
+                return Err((CoreError::Io(err), record, final_segments));
+            }
+
         record.verification_status = crate::models::VerificationStatus::Verifying;
         emit_snapshot(&on_snapshot, &record, 0, 0, shared.snapshots());
 
-        let path = record.output_path();
+        let path = final_path.clone();
         let expected_total = record.total_bytes;
         let expected_sha = record.expected_sha256.clone();
         let segs_for_verify = final_segments.clone();
@@ -1383,8 +1433,9 @@ async fn download_segment(
             });
         }
 
-        const WRITE_BUF_SIZE: usize = 256 * 1024;
-        let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_BUF_SIZE);
+        const BASE_WRITE_BUF: usize = 256 * 1024;
+        const FAST_WRITE_BUF: usize = 1024 * 1024;
+        let mut write_buf: Vec<u8> = Vec::with_capacity(BASE_WRITE_BUF);
         let mut buf_start = segment.cursor.load(Ordering::Acquire);
 
         let flush_buf = |buf: &mut Vec<u8>, start_off: u64| -> std::io::Result<u64> {
@@ -1456,7 +1507,12 @@ async fn download_segment(
                         window_bytes += written;
                         attempt = 0;
 
-                        if write_buf.len() >= WRITE_BUF_SIZE {
+                        let target_buf = if segment.ewma_bps.load(Ordering::Relaxed) > 20 * 1024 * 1024 {
+                            FAST_WRITE_BUF
+                        } else {
+                            BASE_WRITE_BUF
+                        };
+                        if write_buf.len() >= target_buf {
                             let flushed = write_buf.len() as u64;
                             shared.limiter.consume(flushed).await;
                             flush_buf(&mut write_buf, buf_start)?;

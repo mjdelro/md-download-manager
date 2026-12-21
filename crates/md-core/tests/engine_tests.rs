@@ -48,24 +48,22 @@ async fn spawn_test_server(
 
                 let mut range_header: Option<String> = None;
                 for line in lines {
-                    if let Some((k, v)) = line.split_once(':') {
-                        if k.eq_ignore_ascii_case("range") {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("range") {
                             range_header = Some(v.trim().to_string());
                         }
-                    }
                 }
 
                 let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
                 max_seen.fetch_max(cur, Ordering::SeqCst);
 
-                if let Some(limit) = rate_limit_after_conns {
-                    if cur > limit {
+                if let Some(limit) = rate_limit_after_conns
+                    && cur > limit {
                         let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                         let _ = socket.write_all(resp.as_bytes()).await;
                         active.fetch_sub(1, Ordering::SeqCst);
                         return;
                     }
-                }
 
                 let total = payload.len();
                 let (status, start, end) = if support_range {
@@ -285,11 +283,10 @@ async fn pause_and_resume_preserves_progress_and_completes() {
     let mut rx = mgr.subscribe();
     let pause_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some(s) = rx.borrow().iter().find(|d| d.id == rec.id) {
-            if s.downloaded_bytes >= 128 * 1024 && s.status == DownloadStatus::Downloading {
+        if let Some(s) = rx.borrow().iter().find(|d| d.id == rec.id)
+            && s.downloaded_bytes >= 128 * 1024 && s.status == DownloadStatus::Downloading {
                 break;
             }
-        }
         assert!(tokio::time::Instant::now() < pause_deadline, "never made progress before pause");
         let _ = rx.changed().await;
     }
@@ -299,12 +296,11 @@ async fn pause_and_resume_preserves_progress_and_completes() {
     let paused_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let bytes_when_paused;
     loop {
-        if let Some(s) = rx.borrow().iter().find(|d| d.id == rec.id) {
-            if s.status == DownloadStatus::Paused {
+        if let Some(s) = rx.borrow().iter().find(|d| d.id == rec.id)
+            && s.status == DownloadStatus::Paused {
                 bytes_when_paused = s.downloaded_bytes;
                 break;
             }
-        }
         assert!(tokio::time::Instant::now() < paused_deadline, "download did not pause in time");
         let _ = rx.changed().await;
     }
@@ -448,8 +444,8 @@ async fn verification_checks_sha256_match_and_mismatch() {
     let mut rx = mgr.subscribe();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some(s) = rx.borrow().iter().find(|d| d.id == ok_rec.id) {
-            if s.status == DownloadStatus::Completed
+        if let Some(s) = rx.borrow().iter().find(|d| d.id == ok_rec.id)
+            && s.status == DownloadStatus::Completed
                 && s.verification_status != VerificationStatus::None
                 && s.verification_status != VerificationStatus::Verifying
             {
@@ -457,7 +453,6 @@ async fn verification_checks_sha256_match_and_mismatch() {
                 assert_eq!(s.actual_sha256.as_deref(), Some(expected_hex.as_str()));
                 break;
             }
-        }
         assert!(tokio::time::Instant::now() < deadline, "ok verify timed out");
         let _ = rx.changed().await;
     }
@@ -482,8 +477,8 @@ async fn verification_checks_sha256_match_and_mismatch() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some(s) = rx.borrow().iter().find(|d| d.id == bad_rec.id) {
-            if s.status == DownloadStatus::Completed
+        if let Some(s) = rx.borrow().iter().find(|d| d.id == bad_rec.id)
+            && s.status == DownloadStatus::Completed
                 && s.verification_status != VerificationStatus::None
                 && s.verification_status != VerificationStatus::Verifying
             {
@@ -491,7 +486,6 @@ async fn verification_checks_sha256_match_and_mismatch() {
                 assert!(s.error_message.as_deref().unwrap_or("").contains("mismatch"));
                 break;
             }
-        }
         assert!(tokio::time::Instant::now() < deadline, "bad verify timed out");
         let _ = rx.changed().await;
     }
@@ -547,11 +541,10 @@ async fn loopback_api_ping_and_add_download() {
     let mut rx = mgr.subscribe();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some(s) = rx.borrow().iter().find(|d| d.id == id) {
-            if s.status == DownloadStatus::Completed {
+        if let Some(s) = rx.borrow().iter().find(|d| d.id == id)
+            && s.status == DownloadStatus::Completed {
                 break;
             }
-        }
         assert!(tokio::time::Instant::now() < deadline, "api download timed out");
         let _ = rx.changed().await;
     }
@@ -703,4 +696,35 @@ fn multi_format_checksum_verification() {
     let r_bad = md_core::verify_downloaded_file(&path, Some(5), Some("crc32:deadbeef"), &segs)
         .unwrap();
     assert_eq!(r_bad.checksum_ok, Some(false));
+}
+
+#[tokio::test]
+async fn loopback_api_blocks_untrusted_web_origins() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let mgr = DownloadManager::new(db, EngineConfig::default()).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = md_core::build_router(mgr, dir.path().to_path_buf());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+    let evil = client
+        .get(format!("http://{addr}/ping"))
+        .header("Origin", "https://evil.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let ext = client
+        .get(format!("http://{addr}/ping"))
+        .header("Origin", "moz-extension://12345678-1234-1234-1234-1234567890ab")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ext.status(), reqwest::StatusCode::OK);
 }

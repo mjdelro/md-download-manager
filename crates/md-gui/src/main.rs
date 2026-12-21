@@ -293,16 +293,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
-            if ui.get_input_url().trim().is_empty() {
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    if let Ok(text) = cb.get_text() {
+            if ui.get_input_url().trim().is_empty()
+                && let Ok(mut cb) = arboard::Clipboard::new()
+                    && let Ok(text) = cb.get_text() {
                         let t = text.trim();
                         if t.starts_with("http://") || t.starts_with("https://") {
                             ui.set_input_url(SharedString::from(t));
                         }
                     }
-                }
-            }
             ui.set_dialog_error(SharedString::from(""));
             ui.set_show_add_dialog(true);
         });
@@ -628,7 +626,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
-            let parts: Vec<&str> = s.split(|c| c == ' ' || c == ',' || c == ';').collect();
+            let parts: Vec<&str> = s.split([' ', ',', ';']).collect();
             let trailing = if s.ends_with(' ') || s.ends_with(',') || s.ends_with(';') {
                 ""
             } else {
@@ -642,11 +640,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let mut list = draft.lock().unwrap();
             for p in &parts[..complete_count] {
-                if let Some(ext) = Category::normalize_extension(p) {
-                    if !list.contains(&ext) {
+                if let Some(ext) = Category::normalize_extension(p)
+                    && !list.contains(&ext) {
                         list.push(ext);
                     }
-                }
             }
             push_pill_rows(&ui, &list);
             ui.set_cat_ext_input(SharedString::from(trailing));
@@ -676,12 +673,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let cat = Category::parse(ui.get_cat_ext_key().as_str());
             let mut list = draft.lock().unwrap().clone();
             let leftover = ui.get_cat_ext_input().to_string();
-            for part in leftover.split(|c| c == ' ' || c == ',' || c == ';') {
-                if let Some(ext) = Category::normalize_extension(part) {
-                    if !list.contains(&ext) {
+            for part in leftover.split([' ', ',', ';']) {
+                if let Some(ext) = Category::normalize_extension(part)
+                    && !list.contains(&ext) {
                         list.push(ext);
                     }
-                }
             }
             let _ = mgr_clone.set_category_extensions(cat, list);
             ui.set_cat_ext_input(SharedString::from(""));
@@ -728,8 +724,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .iter()
                 .find(|s| s.id == selected)
                 .and_then(|s| s.actual_sha256.clone());
-            if let Some(hash) = full_hash {
-                if let Ok(mut cb) = arboard::Clipboard::new() {
+            if let Some(hash) = full_hash
+                && let Ok(mut cb) = arboard::Clipboard::new() {
                     let _ = cb.set_text(hash);
                     ui.set_copy_feedback(SharedString::from("Copied!"));
                     let ui_weak_reset = ui.as_weak();
@@ -742,7 +738,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         });
                     });
                 }
-            }
         });
     }
 
@@ -998,8 +993,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .find(|s| s.id == id_str)
                 .map(|s| (s.filename.clone(), s.save_dir.join(&s.filename)));
 
-            if let Some((filename, path)) = existing {
-                if path.exists() {
+            if let Some((filename, path)) = existing
+                && path.exists() {
                     if let Some(ui) = ui_weak.upgrade() {
                         ui.set_redownload_id(SharedString::from(id_str));
                         ui.set_redownload_filename(SharedString::from(filename));
@@ -1007,7 +1002,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     return;
                 }
-            }
 
             let _guard = rt.enter();
             let _ = mgr_clone.redownload_with_mode(&id_str, RedownloadMode::Overwrite);
@@ -1125,11 +1119,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let ui_weak = ui.as_weak();
         ui.on_pick_folder(move || {
-            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                if let Some(ui) = ui_weak.upgrade() {
+            if let Some(folder) = rfd::FileDialog::new().pick_folder()
+                && let Some(ui) = ui_weak.upgrade() {
                     ui.set_input_save_dir(SharedString::from(folder.to_string_lossy().as_ref()));
                 }
-            }
         });
     }
 
@@ -1512,8 +1505,8 @@ fn notify_existing_instance(port: u16, cli_url: Option<&str>) -> bool {
     );
     let _ = stream.flush();
 
-    if let Some(url) = cli_url {
-        if let Ok(mut s2) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) {
+    if let Some(url) = cli_url
+        && let Ok(mut s2) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) {
             let body = format!("{{\"url\":\"{}\",\"start_immediately\":true}}", url.replace('"', "\\\""));
             let req = format!(
                 "POST /add HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1522,7 +1515,6 @@ fn notify_existing_instance(port: u16, cli_url: Option<&str>) -> bool {
             let _ = s2.write_all(req.as_bytes());
             let _ = s2.flush();
         }
-    }
     true
 }
 
@@ -1546,8 +1538,8 @@ fn apply_downloaded_update(path: &std::path::Path) {
             .map(std::path::PathBuf::from)
             .or_else(|| std::env::current_exe().ok());
 
-        if let Some(target_path) = target {
-            if let Some(parent) = target_path.parent() {
+        if let Some(target_path) = target
+            && let Some(parent) = target_path.parent() {
                 let tmp = parent.join(format!(
                     ".{}.update-tmp",
                     target_path
@@ -1572,7 +1564,6 @@ fn apply_downloaded_update(path: &std::path::Path) {
                     let _ = std::fs::remove_file(&tmp);
                 }
             }
-        }
         if path
             .extension()
             .and_then(|e| e.to_str())
@@ -1614,7 +1605,7 @@ fn push_browser_items(ui: &MainWindow, list: &[(extensions::BrowserTarget, bool)
 
 fn push_pill_rows(ui: &MainWindow, exts: &[String]) {
     let mut sorted = exts.to_vec();
-    sorted.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    sorted.sort_by_key(|a| a.to_ascii_lowercase());
     let rows: Vec<ModelRc<SharedString>> = sorted
         .chunks(6)
         .map(|chunk| {

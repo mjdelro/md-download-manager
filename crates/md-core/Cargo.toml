@@ -24,6 +24,7 @@ tower-http = { version = "0.6", features = ["cors"] }
 
 [target.'cfg(unix)'.dependencies]
 sha2 = { version = "0.10", features = ["asm"] }
+libc = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "fs"] }

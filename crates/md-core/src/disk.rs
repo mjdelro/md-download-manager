@@ -10,20 +10,17 @@ pub fn available_disk_bytes(dir: &Path) -> Option<u64> {
 
     #[cfg(unix)]
     {
-        let out = std::process::Command::new("df")
-            .arg("-Pk")
-            .arg(check_dir)
-            .output()
-            .ok()?;
-        if !out.status.success() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let c_path = CString::new(check_dir.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if rc != 0 {
             return None;
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let line = text.lines().nth(1)?;
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        // POSIX `df -Pk`: Filesystem 1024-blocks Used Available Capacity Mounted
-        let avail_kb = cols.get(3)?.parse::<u64>().ok()?;
-        Some(avail_kb.saturating_mul(1024))
+        // f_bavail = blocks available to unprivileged user; f_frsize = fragment size.
+        Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
     }
 
     #[cfg(windows)]

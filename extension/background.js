@@ -170,8 +170,8 @@ async function sendToDesktop({
   if (resolvedCookie) {
     payload.cookie = resolvedCookie;
   }
-  if (userAgent || globalThis.navigator?.userAgent) {
-    payload.user_agent = userAgent || globalThis.navigator.userAgent;
+  if (userAgent) {
+    payload.user_agent = userAgent;
   }
 
   const resp = await fetch(`${API_BASE}/add`, {
@@ -327,7 +327,11 @@ api.contextMenus.onClicked.addListener(async (info) => {
   }
 
   try {
-    await sendToDesktop({ url: targetUrl, filename: extractFilename(null, targetUrl) });
+    await sendToDesktop({
+      url: targetUrl,
+      filename: extractFilename(null, targetUrl),
+      referer: info.pageUrl || undefined
+    });
     notify("MD Download Manager", "Sent link to desktop app.");
   } catch (err) {
     notify(
@@ -336,6 +340,46 @@ api.contextMenus.onClicked.addListener(async (info) => {
     );
   }
 });
+
+// Passive stream sniffer: catches HLS (.m3u8) and DASH (.mpd) manifests loaded via fetch/XHR
+// for MSE blob: video players and adds them to the popup's "MEDIA ON THIS PAGE" list.
+if (api.webRequest?.onHeadersReceived) {
+  const STREAM_MIME_RE = /^(application\/(vnd\.apple\.mpegurl|x-mpegurl|dash\+xml)|audio\/mpegurl)/i;
+  const STREAM_EXT_RE = /\.(m3u8|mpd)(\?|#|$)/i;
+  api.webRequest.onHeadersReceived.addListener(
+    (details) => {
+      if (details.tabId < 0 || !isHttpUrl(details.url)) return;
+      if (details.url.startsWith(API_BASE)) return;
+      if (details.statusCode < 200 || details.statusCode >= 300) return;
+
+      let contentType = "";
+      for (const h of details.responseHeaders || []) {
+        if ((h.name || "").toLowerCase() === "content-type") {
+          contentType = h.value || "";
+          break;
+        }
+      }
+
+      const isHls =
+        STREAM_EXT_RE.test(details.url) && /\.m3u8(\?|#|$)/i.test(details.url) ||
+        /mpegurl/i.test(contentType);
+      const isDash = /\.mpd(\?|#|$)/i.test(details.url) || /dash\+xml/i.test(contentType);
+      if (!isHls && !isDash && !STREAM_MIME_RE.test(contentType)) return;
+
+      const list = sniffedByTab.get(details.tabId) || [];
+      if (list.some((item) => item.url === details.url)) return;
+      list.unshift({
+        url: details.url,
+        filename: extractFilename(null, details.url) || (isDash ? "stream.mpd" : "stream.m3u8"),
+        kind: isDash ? "dash" : "hls",
+        referer: details.originUrl || details.documentUrl || undefined
+      });
+      sniffedByTab.set(details.tabId, list.slice(0, 30));
+    },
+    { urls: ["http://*/*", "https://*/*"], types: ["xmlhttprequest", "sub_frame", "other", "media"] },
+    ["responseHeaders"]
+  );
+}
 
 // Primary Firefox interception: cancel attachment responses in webRequest.onHeadersReceived
 // BEFORE Firefox creates a download entry, so "Canceled" never appears in the Downloads popup.
@@ -464,7 +508,11 @@ api.downloads.onCreated.addListener(async (item) => {
       pendingEraseIds.delete(item.id);
       api.downloads.erase?.({ id: item.id }).catch(() => {});
     }, 300);
-    await sendToDesktop({ url: targetUrl, filename });
+    await sendToDesktop({
+      url: targetUrl,
+      filename,
+      referer: item.referrer || undefined
+    });
     await notifyActiveTabToast(`Sent "${filename || "download"}" to MD Download Manager`);
   } catch (err) {
     console.warn("[MD-DM] handoff failed:", err);

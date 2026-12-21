@@ -4,8 +4,8 @@ use std::process::Command;
 use tracing::warn;
 
 const FIREFOX_EXT_ID: &str = "md-download-manager@local";
-const SIGNED_XPI_NAME: &str = "md-download-manager-0.2.0-signed.xpi";
-const UNSIGNED_XPI_NAME: &str = "md-download-manager-0.2.0.xpi";
+const SIGNED_XPI_NAME: &str = "md-download-manager-0.2.2-signed.xpi";
+const UNSIGNED_XPI_NAME: &str = "md-download-manager-0.2.2.xpi";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserKind {
@@ -322,8 +322,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 fn find_extension_dir() -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent() {
             candidates.push(dir.join("extension"));
             candidates.push(dir.join("../share/md-download-manager/extension"));
             candidates.push(dir.join("../Resources/extension"));
@@ -332,7 +332,6 @@ fn find_extension_dir() -> Option<PathBuf> {
                 candidates.push(root.join("extension"));
             }
         }
-    }
     candidates.push(app_data_dir().join("extension"));
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("extension"));
@@ -357,8 +356,8 @@ fn find_xpi_by_name(name: &str) -> Option<PathBuf> {
     if let Some(home) = dirs::home_dir() {
         candidates.push(home.join(name));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent() {
             candidates.push(dir.join(name));
             candidates.push(dir.join("../share/md-download-manager").join(name));
             candidates.push(dir.join("../Resources").join(name));
@@ -366,7 +365,6 @@ fn find_xpi_by_name(name: &str) -> Option<PathBuf> {
                 candidates.push(root.join("dist").join(name));
             }
         }
-    }
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("dist").join(name));
         candidates.push(cwd.join(name));

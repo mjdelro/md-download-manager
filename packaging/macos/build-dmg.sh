@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-VERSION="${VERSION:-0.2.7-beta}"
+VERSION="${VERSION:-0.2.8-beta}"
 ARCH="$(uname -m)"
 APP_BUNDLE="${ROOT_DIR}/target/MD Download Manager.app"
 ICONSET="${ROOT_DIR}/target/logo.iconset"

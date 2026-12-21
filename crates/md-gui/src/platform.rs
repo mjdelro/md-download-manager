@@ -85,11 +85,10 @@ pub fn show_in_folder(path: &Path) {
             .map(|s| s.success())
             .unwrap_or(false);
 
-        if !dbus_ok {
-            if let Some(parent) = path.parent() {
+        if !dbus_ok
+            && let Some(parent) = path.parent() {
                 open_directory(parent);
             }
-        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -148,8 +147,7 @@ pub fn is_system_dark_mode() -> bool {
         if let Ok(out) = Command::new("gsettings")
             .args(["get", "org.gnome.desktop.interface", "color-scheme"])
             .output()
-        {
-            if out.status.success() {
+            && out.status.success() {
                 let s = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
                 if s.contains("prefer-light") {
                     return false;
@@ -158,7 +156,6 @@ pub fn is_system_dark_mode() -> bool {
                     return true;
                 }
             }
-        }
         true
     }
     #[cfg(target_os = "macos")]

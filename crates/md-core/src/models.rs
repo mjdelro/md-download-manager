@@ -170,6 +170,10 @@ impl DownloadRecord {
     pub fn output_path(&self) -> PathBuf {
         self.save_dir.join(&self.filename)
     }
+
+    pub fn part_path(&self) -> PathBuf {
+        self.save_dir.join(format!("{}.mdpart", self.filename))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,6 +225,7 @@ impl DownloadSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct ScheduleRule {
     pub enabled: bool,
     /// Optional start time (local wall clock, HH:MM:SS).
@@ -250,16 +255,6 @@ impl ScheduleRule {
     }
 }
 
-impl Default for ScheduleRule {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            start_time: None,
-            stop_time: None,
-            days: Vec::new(),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueRecord {

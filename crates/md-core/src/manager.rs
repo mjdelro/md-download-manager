@@ -57,8 +57,21 @@ pub fn normalize_url_for_dedup(raw: &str) -> String {
 }
 
 fn build_http_client(config: &EngineConfig) -> Result<Client> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        // Block silent HTTPS -> HTTP downgrade redirects.
+        if let Some(prev) = attempt.previous().last()
+            && prev.scheme() == "https" && attempt.url().scheme() == "http" {
+                return attempt.error("blocked insecure https -> http redirect downgrade");
+            }
+        attempt.follow()
+    });
+
     let mut builder = Client::builder()
         .user_agent(&config.user_agent)
+        .redirect(redirect_policy)
         .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(15))
         .http2_adaptive_window(true)
@@ -70,11 +83,10 @@ fn build_http_client(config: &EngineConfig) -> Result<Client> {
         let trimmed = proxy_url.trim();
         if !trimmed.is_empty() {
             let mut proxy = reqwest::Proxy::all(trimmed)?;
-            if let Some(ref bypass) = config.proxy_bypass {
-                if !bypass.trim().is_empty() {
+            if let Some(ref bypass) = config.proxy_bypass
+                && !bypass.trim().is_empty() {
                     proxy = proxy.no_proxy(reqwest::NoProxy::from_string(bypass));
                 }
-            }
             builder = builder.proxy(proxy);
         }
     }
@@ -140,20 +152,19 @@ impl DownloadManager {
                 .map(|s| (*s).to_string())
                 .collect()
         };
-        list.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+        list.sort_by_key(|a| a.to_ascii_lowercase());
         list
     }
 
     pub fn set_category_extensions(&self, category: Category, exts: Vec<String>) -> Result<()> {
         let mut normalized = Vec::new();
         for raw in exts {
-            if let Some(ext) = Category::normalize_extension(&raw) {
-                if !normalized.contains(&ext) {
+            if let Some(ext) = Category::normalize_extension(&raw)
+                && !normalized.contains(&ext) {
                     normalized.push(ext);
                 }
-            }
         }
-        normalized.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+        normalized.sort_by_key(|a| a.to_ascii_lowercase());
         self.db.save_category_extensions(category, &normalized)?;
         self.category_extensions
             .lock()
@@ -214,11 +225,10 @@ impl DownloadManager {
 
     pub fn add_download(&self, req: AddDownloadRequest) -> Result<DownloadRecord> {
         let parsed = Url::parse(&req.url)?;
-        if !req.allow_duplicate {
-            if let Some(existing_id) = self.find_duplicate_url(&req.url) {
+        if !req.allow_duplicate
+            && let Some(existing_id) = self.find_duplicate_url(&req.url) {
                 return Err(CoreError::DuplicateUrl { existing_id });
             }
-        }
         let host = parsed.host_str().unwrap_or("unknown").to_lowercase();
         let queue_id = req
             .queue_id
@@ -379,10 +389,10 @@ impl DownloadManager {
                 move |dl_bytes, segs| {
                     let db = mgr_for_ckpt.db.clone();
                     let id = ckpt_id.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
+                    drop(tokio::task::spawn_blocking(move || {
                         let _ = db.update_progress(&id, dl_bytes, DownloadStatus::Downloading);
                         let _ = db.checkpoint_segments(&id, &segs);
-                    });
+                    }));
                 },
             )
             .await;
@@ -439,13 +449,12 @@ impl DownloadManager {
             return Ok(());
         }
 
-        if let Some(mut record) = self.db.get_download(id)? {
-            if record.status == DownloadStatus::Queued {
+        if let Some(mut record) = self.db.get_download(id)?
+            && record.status == DownloadStatus::Queued {
                 record.status = DownloadStatus::Paused;
                 self.db.update_download(&record)?;
                 self.publish_snapshot(record_to_snapshot(&self.db, record));
             }
-        }
         Ok(())
     }
 
@@ -552,14 +561,17 @@ impl DownloadManager {
         let _ = self.pause_download(id);
         let record = self.db.get_download(id)?;
         self.db.delete_download(id)?;
-        if delete_file {
-            if let Some(r) = record {
+        if delete_file
+            && let Some(r) = record {
                 let path = r.output_path();
                 if path.exists() {
                     let _ = std::fs::remove_file(path);
                 }
+                let part = r.part_path();
+                if part.exists() {
+                    let _ = std::fs::remove_file(part);
+                }
             }
-        }
         {
             let mut map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
             map.remove(id);
