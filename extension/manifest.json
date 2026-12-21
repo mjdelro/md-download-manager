@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MD Download Manager",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Send links, media, and browser downloads directly to MD Download Manager (127.0.0.1:15151).",
   "browser_specific_settings": {
     "gecko": {

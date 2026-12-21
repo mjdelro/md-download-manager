@@ -220,8 +220,11 @@
 
         const link = e.target?.closest?.("a[href]");
         if (!link) return;
+        if (link.hasAttribute("data-no-md") || link.getAttribute("role") === "button") return;
         const href = link.href;
         if (!isHttpUrl(href)) return;
+        // Skip links that only jump to a #hash on the current page.
+        if (href.split("#")[0] === window.location.href.split("#")[0]) return;
 
         const hasDownloadAttr = link.hasAttribute("download");
         const matchesExt = DOWNLOADABLE_EXT_RE.test(href);
@@ -239,7 +242,9 @@
           const resp = await api.runtime.sendMessage({
             type: "md-dm-add",
             url: href,
-            filename
+            filename,
+            referer: window.location.href,
+            pageCookie: document.cookie || ""
           });
           if (resp && resp.ok) {
             showToast(`Sent "${filename}" to MD Download Manager`);

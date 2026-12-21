@@ -4,8 +4,8 @@ use std::process::Command;
 use tracing::warn;
 
 const FIREFOX_EXT_ID: &str = "md-download-manager@local";
-const SIGNED_XPI_NAME: &str = "md-download-manager-0.1.0-signed.xpi";
-const UNSIGNED_XPI_NAME: &str = "md-download-manager-0.1.0.xpi";
+const SIGNED_XPI_NAME: &str = "md-download-manager-0.2.0-signed.xpi";
+const UNSIGNED_XPI_NAME: &str = "md-download-manager-0.2.0.xpi";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserKind {

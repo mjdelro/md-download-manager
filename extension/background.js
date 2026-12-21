@@ -19,6 +19,16 @@ let lastPingMs = 0;
 const sniffedByTab = new Map(); // tabId -> Array<{url, filename, kind}>
 const pendingEraseIds = new Set();
 
+function sanitizeFilename(name) {
+  if (!name) return undefined;
+  const base = String(name).split(/[\\/]/).pop() || "";
+  const cleaned = base
+    .replace(/[\u0000-\u001f:*?"<>|]/g, "_")
+    .replace(/^\.+|\.+$/g, "")
+    .trim();
+  return cleaned || undefined;
+}
+
 function parseContentDispositionFilename(value) {
   if (!value) return undefined;
   const parts = value.split(";").map((p) => p.trim());
@@ -43,7 +53,7 @@ function parseContentDispositionFilename(value) {
       }
     }
   }
-  return ext || plain;
+  return sanitizeFilename(ext || plain);
 }
 
 async function getSettings() {
@@ -87,20 +97,64 @@ async function pingDesktop(force = false) {
   return desktopOnline;
 }
 
-async function buildCookieHeader(url) {
-  if (!api.cookies?.getAll || !isHttpUrl(url)) return undefined;
-  try {
-    const cookies = await api.cookies.getAll({ url });
-    if (!Array.isArray(cookies) || cookies.length === 0) return undefined;
-    return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
-  } catch {
-    return undefined;
+async function buildCookieHeader(url, fallbackUrl, pageCookie) {
+  const cookieMap = new Map();
+
+  // Merge non-HttpOnly page cookies (helps sites like Gofile when cookies are partitioned).
+  if (typeof pageCookie === "string" && pageCookie.trim()) {
+    for (const pair of pageCookie.split(";")) {
+      const idx = pair.indexOf("=");
+      if (idx > 0) {
+        const name = pair.slice(0, idx).trim();
+        const value = pair.slice(idx + 1).trim();
+        if (name) cookieMap.set(name, value);
+      }
+    }
   }
+
+  if (api.cookies?.getAll && isHttpUrl(url)) {
+    const urlsToQuery = [url];
+    if (fallbackUrl && isHttpUrl(fallbackUrl) && fallbackUrl !== url) {
+      urlsToQuery.push(fallbackUrl);
+    }
+
+    for (const target of urlsToQuery) {
+      // Query unpartitioned cookies first, then partitioned (Firefox Total Cookie Protection / Chrome CHIPS).
+      for (const query of [{ url: target }, { url: target, partitionKey: {} }]) {
+        try {
+          const cookies = await api.cookies.getAll(query);
+          if (Array.isArray(cookies)) {
+            for (const c of cookies) {
+              if (c?.name && !cookieMap.has(c.name)) {
+                cookieMap.set(c.name, c.value ?? "");
+              }
+            }
+          }
+        } catch {
+          // Ignore browsers that reject partitionKey or restricted domains.
+        }
+      }
+    }
+  }
+
+  if (cookieMap.size === 0) return undefined;
+  return Array.from(cookieMap.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join("; ");
 }
 
-async function sendToDesktop({ url, filename, queueId, maxConnections, referer, cookie, userAgent }) {
+async function sendToDesktop({
+  url,
+  filename,
+  queueId,
+  maxConnections,
+  referer,
+  cookie,
+  pageCookie,
+  userAgent
+}) {
   const settings = await getSettings();
-  const resolvedCookie = cookie || (await buildCookieHeader(url));
+  const resolvedCookie = cookie || (await buildCookieHeader(url, referer, pageCookie));
   const payload = {
     url,
     start_immediately: true,
@@ -232,7 +286,12 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
   const referer = msg.referer || sender?.tab?.url || undefined;
-  sendToDesktop({ url: msg.url, filename: msg.filename, referer })
+  sendToDesktop({
+    url: msg.url,
+    filename: msg.filename,
+    referer,
+    pageCookie: msg.pageCookie
+  })
     .then((data) => {
       desktopOnline = true;
       updateBadge().catch(() => {});
@@ -285,6 +344,7 @@ if (api.webRequest?.onHeadersReceived) {
     api.webRequest.onHeadersReceived.addListener(
       (details) => {
         if (!autoInterceptCached || !desktopOnline) return {};
+        if (details.method && details.method.toUpperCase() !== "GET") return {};
         if (details.statusCode < 200 || details.statusCode >= 300) return {};
         if (!isHttpUrl(details.url)) return {};
         // Ignore our own loopback calls and XHR/fetch/media element playback streams.
@@ -301,10 +361,12 @@ if (api.webRequest?.onHeadersReceived) {
         }
 
         const isAttachment = /attachment/i.test(contentDisp);
+        const isHtml = /^text\/html/i.test(contentType);
         const isInlineMediaNav =
           details.type === "main_frame" && /^(audio|video)\//i.test(contentType);
         const isDownloadMime = DOWNLOAD_MIME_RE.test(contentType);
         const hasDownloadExt = DOWNLOAD_EXT_RE.test(details.url);
+        if (isHtml && !isAttachment) return {};
         if (!isAttachment && !isInlineMediaNav && !(isDownloadMime && hasDownloadExt)) return {};
 
         let filename =

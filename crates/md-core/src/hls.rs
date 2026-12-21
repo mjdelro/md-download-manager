@@ -10,8 +10,11 @@ use tokio::sync::watch;
 use tracing::info;
 use url::Url;
 
+use crate::engine::apply_request_headers;
 use crate::error::{CoreError, Result};
-use crate::models::{DownloadRecord, DownloadSnapshot, DownloadStatus, VerificationStatus};
+use crate::models::{
+    DownloadRecord, DownloadSnapshot, DownloadStatus, RequestHeaders, VerificationStatus,
+};
 use crate::speed::SpeedLimiter;
 
 pub fn is_hls_url(url: &str) -> bool {
@@ -35,7 +38,14 @@ where
     record.status = DownloadStatus::Probing;
     emit_hls_snapshot(&on_snapshot, &record, 0, 0);
 
-    let (playlist_url, segment_urls) = match resolve_media_playlist(&client, &record.url, 0).await {
+    let req_headers = RequestHeaders {
+        referer: record.referer.clone(),
+        cookie: record.cookie.clone(),
+        user_agent: record.user_agent.clone(),
+    };
+
+    let (playlist_url, segment_urls) =
+        match resolve_media_playlist(&client, &record.url, &req_headers, 0).await {
         Ok(res) => res,
         Err(err) => {
             record.status = DownloadStatus::Failed;
@@ -109,7 +119,8 @@ where
     const HLS_CONCURRENCY: usize = 8;
     let mut seg_stream = stream::iter(segment_urls.into_iter().enumerate().map(|(idx, seg_url)| {
         let client = client.clone();
-        async move { (idx, fetch_segment_with_retry(&client, &seg_url, 3).await) }
+        let headers = req_headers.clone();
+        async move { (idx, fetch_segment_with_retry(&client, &seg_url, &headers, 3).await) }
     }))
     .buffered(HLS_CONCURRENCY);
 
@@ -203,6 +214,7 @@ where
 async fn resolve_media_playlist(
     client: &Client,
     url_str: &str,
+    req_headers: &RequestHeaders,
     depth: u8,
 ) -> Result<(String, Vec<String>)> {
     if depth > 3 {
@@ -211,7 +223,9 @@ async fn resolve_media_playlist(
             message: "HLS playlist redirect depth exceeded".to_string(),
         });
     }
-    let resp = client.get(url_str).send().await?;
+    let resp = apply_request_headers(client.get(url_str), req_headers)
+        .send()
+        .await?;
     if !resp.status().is_success() {
         return Err(CoreError::HttpStatus {
             status: resp.status().as_u16(),
@@ -257,7 +271,7 @@ async fn resolve_media_playlist(
             i += 1;
         }
         if let Some(variant) = best_url {
-            return Box::pin(resolve_media_playlist(client, &variant, depth + 1)).await;
+            return Box::pin(resolve_media_playlist(client, &variant, req_headers, depth + 1)).await;
         }
     }
 
@@ -274,10 +288,18 @@ async fn resolve_media_playlist(
     Ok((url_str.to_string(), segments))
 }
 
-async fn fetch_segment_with_retry(client: &Client, url: &str, max_retries: u32) -> Result<Vec<u8>> {
+async fn fetch_segment_with_retry(
+    client: &Client,
+    url: &str,
+    req_headers: &RequestHeaders,
+    max_retries: u32,
+) -> Result<Vec<u8>> {
     let mut attempt = 0;
     loop {
-        match client.get(url).send().await {
+        match apply_request_headers(client.get(url), req_headers)
+            .send()
+            .await
+        {
             Ok(resp) if resp.status().is_success() => {
                 let bytes = resp.bytes().await?;
                 return Ok(bytes.to_vec());

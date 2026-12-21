@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use reqwest::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, COOKIE, ETAG, IF_RANGE,
-    LAST_MODIFIED, RANGE, REFERER, RETRY_AFTER, USER_AGENT,
+    ACCEPT, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_TYPE, COOKIE, ETAG, IF_RANGE, LAST_MODIFIED, ORIGIN, RANGE, REFERER, RETRY_AFTER,
+    USER_AGENT,
 };
 use reqwest::{Client, RequestBuilder, StatusCode};
 use tokio::sync::{watch, mpsc};
@@ -27,6 +28,7 @@ pub struct ProbeResult {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub suggested_filename: Option<String>,
+    pub content_type: Option<String>,
     pub final_url: String,
 }
 
@@ -249,10 +251,25 @@ pub struct EngineOutput {
     pub rate_limited_count: u32,
 }
 
-fn apply_request_headers(mut req: RequestBuilder, headers: &RequestHeaders) -> RequestBuilder {
+pub(crate) fn apply_request_headers(
+    mut req: RequestBuilder,
+    headers: &RequestHeaders,
+) -> RequestBuilder {
+    // Request identity encoding so byte-range offsets always match raw file bytes.
+    req = req.header(ACCEPT, "*/*").header(ACCEPT_ENCODING, "identity");
     if let Some(ref r) = headers.referer {
-        if !r.trim().is_empty() {
-            req = req.header(REFERER, r.trim());
+        let trimmed = r.trim();
+        if !trimmed.is_empty() {
+            req = req.header(REFERER, trimmed);
+            if let Ok(parsed) = Url::parse(trimmed) {
+                if let Some(host) = parsed.host_str() {
+                    let origin = match parsed.port() {
+                        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+                        None => format!("{}://{host}", parsed.scheme()),
+                    };
+                    req = req.header(ORIGIN, origin);
+                }
+            }
         }
     }
     if let Some(ref c) = headers.cookie {
@@ -336,6 +353,7 @@ pub async fn probe_url_with_headers(
             let etag = header_string(headers, ETAG);
             let last_modified = header_string(headers, LAST_MODIFIED);
             let suggested_filename = parse_content_disposition(headers);
+            let content_type = header_string(headers, CONTENT_TYPE);
 
             if total_bytes.is_some() {
                 return Ok(ProbeResult {
@@ -344,6 +362,7 @@ pub async fn probe_url_with_headers(
                     etag,
                     last_modified,
                     suggested_filename,
+                    content_type,
                     final_url,
                 });
             }
@@ -351,22 +370,53 @@ pub async fn probe_url_with_headers(
     }
 
     // Fallback: GET with Range: bytes=0-0 (handles servers/presigned URLs that reject HEAD).
-    let resp = apply_request_headers(client.get(url).header(RANGE, "bytes=0-0"), req_headers)
+    let range_resp = apply_request_headers(client.get(url).header(RANGE, "bytes=0-0"), req_headers)
         .send()
         .await?;
 
-    let status = resp.status();
+    let status = range_resp.status();
     if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
         return Err(CoreError::RateLimited {
-            retry_after_secs: parse_retry_after(resp.headers()),
+            retry_after_secs: parse_retry_after(range_resp.headers()),
         });
     }
-    if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
+
+    // Second fallback: plain GET without Range (some CDNs reject HEAD and Range: bytes=0-0
+    // with 400/403/405/416/501 even though a normal GET succeeds).
+    let resp = if matches!(
+        status,
+        StatusCode::BAD_REQUEST
+            | StatusCode::FORBIDDEN
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::RANGE_NOT_SATISFIABLE
+            | StatusCode::NOT_IMPLEMENTED
+    ) {
+        let plain = apply_request_headers(client.get(url), req_headers)
+            .send()
+            .await?;
+        let p_status = plain.status();
+        if p_status == StatusCode::TOO_MANY_REQUESTS || p_status == StatusCode::SERVICE_UNAVAILABLE {
+            return Err(CoreError::RateLimited {
+                retry_after_secs: parse_retry_after(plain.headers()),
+            });
+        }
+        if !p_status.is_success() {
+            return Err(CoreError::HttpStatus {
+                status: p_status.as_u16(),
+                message: p_status.canonical_reason().unwrap_or("error").to_string(),
+            });
+        }
+        plain
+    } else if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
         return Err(CoreError::HttpStatus {
             status: status.as_u16(),
             message: status.canonical_reason().unwrap_or("error").to_string(),
         });
-    }
+    } else {
+        range_resp
+    };
+
+    let status = resp.status();
 
     let final_url = resp.url().to_string();
     let headers = resp.headers();
@@ -382,6 +432,7 @@ pub async fn probe_url_with_headers(
     let etag = header_string(headers, ETAG);
     let last_modified = header_string(headers, LAST_MODIFIED);
     let suggested_filename = parse_content_disposition(headers);
+    let content_type = header_string(headers, CONTENT_TYPE);
 
     Ok(ProbeResult {
         total_bytes,
@@ -389,6 +440,7 @@ pub async fn probe_url_with_headers(
         etag,
         last_modified,
         suggested_filename,
+        content_type,
         final_url,
     })
 }
@@ -413,11 +465,16 @@ pub fn infer_filename(url_str: &str, suggested: Option<&str>) -> String {
 }
 
 fn sanitize_filename(raw: &str) -> String {
-    raw.trim()
+    let base = raw
+        .trim()
         .trim_matches('"')
-        .chars()
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or(raw);
+    base.chars()
+        .filter(|c| !c.is_control())
         .map(|c| match c {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             _ => c,
         })
         .collect::<String>()
@@ -571,6 +628,24 @@ where
 
         match probed {
             Some((working_url, probe)) => {
+                // Guard against silently saving an HTML error/login page as a binary/media file
+                // (common on hosts like Gofile when auth cookies/referer are missing or expired).
+                let is_html = probe
+                    .content_type
+                    .as_deref()
+                    .map(|ct| ct.trim().to_ascii_lowercase().starts_with("text/html"))
+                    .unwrap_or(false);
+                let expects_html = record.filename.to_ascii_lowercase().ends_with(".html")
+                    || record.filename.to_ascii_lowercase().ends_with(".htm");
+                if is_html && !expects_html {
+                    let err = CoreError::InvalidConfig(
+                        "Server returned an HTML page instead of the file (auth cookie or referer may be missing or expired).".to_string(),
+                    );
+                    record.status = DownloadStatus::Failed;
+                    record.error_message = Some(err.to_string());
+                    return Err((err, record, existing_segments));
+                }
+
                 if working_url != record.url {
                     debug!("switched download {} to mirror {}", record.id, working_url);
                     record.url = working_url;
@@ -1278,6 +1353,16 @@ async fn download_segment(
         if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
             return Err(CoreError::RateLimited {
                 retry_after_secs: parse_retry_after(resp.headers()),
+            });
+        }
+        // Many CDNs reject parallel Range connections with 403 instead of 429;
+        // back off the host cap and retry cleanly when multiple workers are active.
+        if status == StatusCode::FORBIDDEN
+            && supports_range
+            && shared.active_workers.load(Ordering::Relaxed) > 1
+        {
+            return Err(CoreError::RateLimited {
+                retry_after_secs: Some(2),
             });
         }
 
