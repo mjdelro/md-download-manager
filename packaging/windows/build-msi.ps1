@@ -17,5 +17,8 @@ wix build `
     -d "Version=$Version" `
     -o $OutMsi `
     (Join-Path $RootDir "packaging\windows\md-download-manager.wxs")
+if ($LASTEXITCODE -ne 0) {
+    exit $LASTEXITCODE
+}
 
 Write-Host "Built: $OutMsi"

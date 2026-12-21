@@ -54,11 +54,13 @@ Browse all versions on the [Releases page](https://github.com/mjdelro/md-downloa
 > ./MDDownloadManager-0.2.10-beta-x86_64.AppImage
 > ```
 
-### Code Signing Policy
+### Code Signing & Verification
 
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+Windows installers are currently **unsigned** while the project builds public adoption (a prerequisite for free OSS code signing programs).
 
-- **Maintainers & Approvers:** [mjdelro](https://github.com/mjdelro)
+- **Windows SmartScreen / Defender:** On first launch, click **More info → Run anyway** if SmartScreen prompts for an unknown publisher. Each release is also eligible for free false-positive submission to Microsoft Security Intelligence.
+- **Checksums:** Every release includes a `SHA256SUMS.txt` file generated in CI so you can verify downloaded installers match the GitHub Actions build output.
+- **Maintainer:** [mjdelro](https://github.com/mjdelro)
 - **Build System:** All release artifacts are built reproducibly from this repository via GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
 - **Privacy Policy:** See [PRIVACY.md](PRIVACY.md).
 
