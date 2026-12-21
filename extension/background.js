@@ -17,7 +17,61 @@ let desktopOnline = false;
 let autoInterceptCached = true;
 let lastPingMs = 0;
 const sniffedByTab = new Map(); // tabId -> Array<{url, filename, kind}>
+const networkStreamsByTab = new Map(); // tabId -> Array<{url, filename, kind, referer, sizeBytes, score, qualityLabel}>
 const pendingEraseIds = new Set();
+
+function parseQualityInfo(url, sizeBytes = 0, kind = "") {
+  const s = String(url || "").toLowerCase();
+  let score = 0;
+  let qualityLabel = "";
+
+  // Prefer master playlists because md-core's HLS engine picks the highest BANDWIDTH variant.
+  if (kind === "hls" && /(master|index|playlist)\.m3u8(\?|#|$)/i.test(s)) {
+    score += 5000;
+    qualityLabel = "Best (HLS)";
+  } else if (kind === "hls") {
+    score += 2000;
+    qualityLabel = "HLS";
+  } else if (kind === "dash") {
+    score += 1800;
+    qualityLabel = "DASH";
+  }
+
+  if (/(^|[_\-./=?&])(2160p?|4k|uhd)([_\-./=?&]|$)/.test(s)) {
+    score += 2160;
+    qualityLabel = qualityLabel || "2160p";
+  } else if (/(^|[_\-./=?&])(1440p?|2k|qhd)([_\-./=?&]|$)/.test(s)) {
+    score += 1440;
+    qualityLabel = qualityLabel || "1440p";
+  } else if (/(^|[_\-./=?&])(1080p?|fhd|fullhd)([_\-./=?&]|$)/.test(s)) {
+    score += 1080;
+    qualityLabel = qualityLabel || "1080p";
+  } else if (/(^|[_\-./=?&])(720p?|hd)([_\-./=?&]|$)/.test(s)) {
+    score += 720;
+    qualityLabel = qualityLabel || "720p";
+  } else if (/(^|[_\-./=?&])480p?([_\-./=?&]|$)/.test(s)) {
+    score += 480;
+    qualityLabel = qualityLabel || "480p";
+  } else if (/(^|[_\-./=?&])360p?([_\-./=?&]|$)/.test(s)) {
+    score += 360;
+    qualityLabel = qualityLabel || "360p";
+  } else if (/(^|[_\-./=?&])240p?([_\-./=?&]|$)/.test(s)) {
+    score += 240;
+    qualityLabel = qualityLabel || "240p";
+  }
+
+  // Tie-break by file size in MB (capped so it never overrides explicit resolution tags).
+  if (sizeBytes > 0) {
+    score += Math.min(400, Math.round(sizeBytes / (1024 * 1024)));
+  }
+
+  return { score, qualityLabel };
+}
+
+function getSortedNetworkStreams(tabId) {
+  const list = networkStreamsByTab.get(tabId) || [];
+  return [...list].sort((a, b) => (b.score || 0) - (a.score || 0));
+}
 
 function sanitizeFilename(name) {
   if (!name) return undefined;
@@ -276,8 +330,23 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
   if (msg.type === "md-dm-get-sniffed") {
-    const items = sniffedByTab.get(msg.tabId) || [];
-    sendResponse({ ok: true, items });
+    const domItems = sniffedByTab.get(msg.tabId) || [];
+    const netItems = getSortedNetworkStreams(msg.tabId);
+    const seen = new Set();
+    const merged = [];
+    for (const item of [...netItems, ...domItems]) {
+      if (item?.url && !seen.has(item.url)) {
+        seen.add(item.url);
+        merged.push(item);
+      }
+    }
+    sendResponse({ ok: true, items: merged.slice(0, 30) });
+    return;
+  }
+  if (msg.type === "md-dm-get-streams") {
+    const tabId = typeof msg.tabId === "number" ? msg.tabId : sender?.tab?.id;
+    const streams = typeof tabId === "number" ? getSortedNetworkStreams(tabId) : [];
+    sendResponse({ ok: true, streams });
     return;
   }
   if (msg.type !== "md-dm-add") return;
@@ -307,6 +376,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 api.tabs?.onRemoved?.addListener((tabId) => {
   sniffedByTab.delete(tabId);
+  networkStreamsByTab.delete(tabId);
 });
 
 // Keep desktop status warm so downloads.onCreated doesn't stall on a network probe.
@@ -341,40 +411,65 @@ api.contextMenus.onClicked.addListener(async (info) => {
   }
 });
 
-// Passive stream sniffer: catches HLS (.m3u8) and DASH (.mpd) manifests loaded via fetch/XHR
-// for MSE blob: video players and adds them to the popup's "MEDIA ON THIS PAGE" list.
+// Passive stream sniffer: catches HLS (.m3u8), DASH (.mpd), and direct video streams loaded via
+// fetch/XHR/media elements (including MSE blob: video players) and ranks them by quality.
 if (api.webRequest?.onHeadersReceived) {
   const STREAM_MIME_RE = /^(application\/(vnd\.apple\.mpegurl|x-mpegurl|dash\+xml)|audio\/mpegurl)/i;
   const STREAM_EXT_RE = /\.(m3u8|mpd)(\?|#|$)/i;
+  const VIDEO_MIME_RE = /^video\/(mp4|webm|x-matroska|quicktime|x-msvideo|mpeg|ogg)/i;
+  const SKIP_SEGMENT_RE = /\.(ts|m4s|cmfv|cmfa)(\?|#|$)/i;
   api.webRequest.onHeadersReceived.addListener(
     (details) => {
       if (details.tabId < 0 || !isHttpUrl(details.url)) return;
       if (details.url.startsWith(API_BASE)) return;
       if (details.statusCode < 200 || details.statusCode >= 300) return;
+      if (SKIP_SEGMENT_RE.test(details.url)) return;
 
       let contentType = "";
+      let contentLength = 0;
       for (const h of details.responseHeaders || []) {
-        if ((h.name || "").toLowerCase() === "content-type") {
-          contentType = h.value || "";
-          break;
+        const name = (h.name || "").toLowerCase();
+        if (name === "content-type") contentType = h.value || "";
+        if (name === "content-length") {
+          const parsed = Number.parseInt(h.value || "", 10);
+          if (Number.isFinite(parsed) && parsed > 0) contentLength = parsed;
         }
       }
 
       const isHls =
-        STREAM_EXT_RE.test(details.url) && /\.m3u8(\?|#|$)/i.test(details.url) ||
+        (STREAM_EXT_RE.test(details.url) && /\.m3u8(\?|#|$)/i.test(details.url)) ||
         /mpegurl/i.test(contentType);
       const isDash = /\.mpd(\?|#|$)/i.test(details.url) || /dash\+xml/i.test(contentType);
-      if (!isHls && !isDash && !STREAM_MIME_RE.test(contentType)) return;
+      const isVideoStream =
+        VIDEO_MIME_RE.test(contentType) && (contentLength === 0 || contentLength >= 256 * 1024);
 
-      const list = sniffedByTab.get(details.tabId) || [];
-      if (list.some((item) => item.url === details.url)) return;
-      list.unshift({
+      if (!isHls && !isDash && !STREAM_MIME_RE.test(contentType) && !isVideoStream) return;
+
+      const kind = isDash ? "dash" : isHls ? "hls" : "video";
+      const { score, qualityLabel } = parseQualityInfo(details.url, contentLength, kind);
+      const entry = {
         url: details.url,
-        filename: extractFilename(null, details.url) || (isDash ? "stream.mpd" : "stream.m3u8"),
-        kind: isDash ? "dash" : "hls",
-        referer: details.originUrl || details.documentUrl || undefined
-      });
-      sniffedByTab.set(details.tabId, list.slice(0, 30));
+        filename:
+          extractFilename(null, details.url) ||
+          (isDash ? "stream.mpd" : isHls ? "stream.m3u8" : "video.mp4"),
+        kind,
+        referer: details.originUrl || details.documentUrl || undefined,
+        sizeBytes: contentLength,
+        score,
+        qualityLabel
+      };
+
+      const netList = networkStreamsByTab.get(details.tabId) || [];
+      const existingIdx = netList.findIndex((item) => item.url === details.url);
+      if (existingIdx >= 0) {
+        if (contentLength > (netList[existingIdx].sizeBytes || 0)) {
+          netList[existingIdx] = entry;
+          networkStreamsByTab.set(details.tabId, netList);
+        }
+        return;
+      }
+      netList.unshift(entry);
+      networkStreamsByTab.set(details.tabId, netList.slice(0, 30));
     },
     { urls: ["http://*/*", "https://*/*"], types: ["xmlhttprequest", "sub_frame", "other", "media"] },
     ["responseHeaders"]

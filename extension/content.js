@@ -6,9 +6,20 @@
   let overlayEnabled = true;
   let autoInterceptEnabled = true;
   let desktopOnline = false;
+  let cachedStreams = []; // sorted highest quality first from background webRequest sniffer
+  let lastStreamsFetchMs = 0;
   let toastTimer = null;
   let toastEl = null;
   const tracked = new Map(); // mediaEl -> { btn }
+
+  const ICON_ARROW =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12"/><path d="M6.5 11.5L12 17l5.5-5.5"/><path d="M5 20h14"/></svg>';
+  const ICON_PENDING =
+    '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="6" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="18" cy="12" r="2"/></svg>';
+  const ICON_CHECK =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+  const ICON_ERROR =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 6v8"/><circle cx="12" cy="18" r="1" fill="currentColor"/></svg>';
 
   function showToast(message, isError = false) {
     if (!toastEl) {
@@ -31,14 +42,109 @@
     return typeof url === "string" && (url.startsWith("http://") || url.startsWith("https://"));
   }
 
-  function resolveMediaUrl(el) {
-    if (isHttpUrl(el.currentSrc)) return el.currentSrc;
-    if (isHttpUrl(el.src)) return el.src;
-    const sources = el.querySelectorAll("source");
-    for (const s of sources) {
-      if (isHttpUrl(s.src)) return s.src;
+  function scoreSource(url, hintText = "", sizeAttr = 0) {
+    const combined = `${url || ""} ${hintText || ""}`.toLowerCase();
+    let score = 0;
+    let qualityLabel = "";
+
+    if (/\.m3u8(\?|#|$)/i.test(url)) {
+      if (/(master|index|playlist)\.m3u8(\?|#|$)/i.test(url)) {
+        score += 5000;
+        qualityLabel = "Best (HLS)";
+      } else {
+        score += 2000;
+        qualityLabel = "HLS";
+      }
+    } else if (/\.mpd(\?|#|$)/i.test(url)) {
+      score += 1800;
+      qualityLabel = "DASH";
     }
+
+    const resMatch = combined.match(/(?:^|[^0-9])(4320|2160|1440|1080|720|540|480|360|240)p?(?:[^0-9]|$)/);
+    if (resMatch) {
+      const h = Number.parseInt(resMatch[1], 10);
+      score += h;
+      if (!qualityLabel) qualityLabel = `${h}p`;
+    } else if (/(^|[_\-./=?&\s])(4k|uhd)([_\-./=?&\s]|$)/.test(combined)) {
+      score += 2160;
+      if (!qualityLabel) qualityLabel = "4K";
+    } else if (/(^|[_\-./=?&\s])(2k|qhd)([_\-./=?&\s]|$)/.test(combined)) {
+      score += 1440;
+      if (!qualityLabel) qualityLabel = "1440p";
+    } else if (/(^|[_\-./=?&\s])(fhd|fullhd)([_\-./=?&\s]|$)/.test(combined)) {
+      score += 1080;
+      if (!qualityLabel) qualityLabel = "1080p";
+    } else if (/(^|[_\-./=?&\s])hd([_\-./=?&\s]|$)/.test(combined)) {
+      score += 720;
+      if (!qualityLabel) qualityLabel = "HD";
+    }
+
+    if (Number.isFinite(sizeAttr) && sizeAttr > 0) {
+      score += Math.min(400, sizeAttr);
+    }
+
+    return { score, qualityLabel };
+  }
+
+  function isActiveVideo(el) {
+    if (el.tagName !== "VIDEO") return false;
+    return !el.paused || el.readyState >= 2 || el.videoWidth > 0;
+  }
+
+  function resolveMediaCandidate(el) {
+    const candidates = [];
+
+    for (const s of el.querySelectorAll("source")) {
+      const src = s.src || s.getAttribute("src") || "";
+      if (!isHttpUrl(src)) continue;
+      const hint = [
+        s.getAttribute("label"),
+        s.getAttribute("res"),
+        s.getAttribute("data-res"),
+        s.getAttribute("data-quality"),
+        s.getAttribute("title"),
+        s.getAttribute("media")
+      ]
+        .filter(Boolean)
+        .join(" ");
+      const sizeAttr = Number.parseInt(s.getAttribute("size") || "", 10) || 0;
+      const { score, qualityLabel } = scoreSource(src, hint, sizeAttr);
+      candidates.push({ url: src, score, qualityLabel, kind: el.tagName.toLowerCase() });
+    }
+
+    if (isHttpUrl(el.currentSrc)) {
+      const { score, qualityLabel } = scoreSource(el.currentSrc);
+      candidates.push({ url: el.currentSrc, score, qualityLabel, kind: el.tagName.toLowerCase() });
+    }
+    if (isHttpUrl(el.src)) {
+      const { score, qualityLabel } = scoreSource(el.src);
+      candidates.push({ url: el.src, score, qualityLabel, kind: el.tagName.toLowerCase() });
+    }
+
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => b.score - a.score);
+      return candidates[0];
+    }
+
+    // Fallback for blob: / MSE playing videos: pick the highest-ranked network-sniffed stream.
+    if (isActiveVideo(el) && cachedStreams.length > 0) {
+      const top = cachedStreams[0];
+      if (top && isHttpUrl(top.url)) {
+        return {
+          url: top.url,
+          score: top.score || 0,
+          qualityLabel: top.qualityLabel || (top.kind === "hls" ? "HLS" : top.kind === "dash" ? "DASH" : ""),
+          kind: top.kind || "video",
+          referer: top.referer
+        };
+      }
+    }
+
     return null;
+  }
+
+  function resolveMediaUrl(el) {
+    return resolveMediaCandidate(el)?.url || null;
   }
 
   function inferFilename(url) {
@@ -52,20 +158,30 @@
     return undefined;
   }
 
+  function buildButtonTitle(candidate) {
+    if (candidate?.qualityLabel) {
+      return `Download ${candidate.qualityLabel} with MD Download Manager`;
+    }
+    return "Download with MD Download Manager";
+  }
+
   function positionButton(el, btn) {
     if (!overlayEnabled || !el.isConnected) {
       btn.classList.add("hidden");
       return;
     }
-    const url = resolveMediaUrl(el);
-    if (!url) {
+    const candidate = resolveMediaCandidate(el);
+    if (!candidate) {
       btn.classList.add("hidden");
       return;
     }
+    btn.title = buildButtonTitle(candidate);
     const rect = el.getBoundingClientRect();
+    const minW = el.tagName === "VIDEO" ? 120 : 60;
+    const minH = el.tagName === "VIDEO" ? 68 : 24;
     const visible =
-      rect.width >= 60 &&
-      rect.height >= 24 &&
+      rect.width >= minW &&
+      rect.height >= minH &&
       rect.bottom > 0 &&
       rect.right > 0 &&
       rect.top < window.innerHeight &&
@@ -77,57 +193,86 @@
     }
 
     btn.classList.remove("hidden");
-    const btnWidth = btn.offsetWidth || 108;
-    const top = Math.max(6, Math.min(window.innerHeight - 32, rect.top + 8));
-    const left = Math.max(6, Math.min(window.innerWidth - btnWidth - 6, rect.right - btnWidth - 8));
+    const btnSize = 30;
+    const top = Math.max(6, Math.min(window.innerHeight - btnSize - 6, rect.top + 8));
+    const left = Math.max(6, Math.min(window.innerWidth - btnSize - 6, rect.right - btnSize - 8));
     btn.style.top = `${Math.round(top)}px`;
     btn.style.left = `${Math.round(left)}px`;
   }
 
   function attachToMedia(el) {
     if (tracked.has(el)) return;
-    if (!resolveMediaUrl(el)) return;
+    const initialCandidate = resolveMediaCandidate(el);
+    if (!initialCandidate) return;
 
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "md-dm-overlay-btn hidden";
-    btn.textContent = "↓ Download";
-    btn.title = "Download with MD Download Manager";
+    btn.innerHTML = ICON_ARROW;
+    btn.setAttribute("aria-label", "Download with MD Download Manager");
+    btn.title = buildButtonTitle(initialCandidate);
 
     btn.addEventListener("click", async (e) => {
       e.preventDefault();
       e.stopPropagation();
-      const url = resolveMediaUrl(el);
-      if (!url) return;
+      const candidate = resolveMediaCandidate(el);
+      if (!candidate) return;
 
-      btn.textContent = "Sending…";
+      btn.innerHTML = ICON_PENDING;
+      btn.classList.add("sending");
       btn.classList.remove("sent", "err");
       try {
         const resp = await api.runtime.sendMessage({
           type: "md-dm-add",
-          url,
-          filename: inferFilename(url)
+          url: candidate.url,
+          filename: inferFilename(candidate.url),
+          referer: candidate.referer || window.location.href,
+          pageCookie: document.cookie || ""
         });
+        btn.classList.remove("sending");
         if (resp && resp.ok) {
-          btn.textContent = "✓ Sent";
+          btn.innerHTML = ICON_CHECK;
           btn.classList.add("sent");
+          const label = candidate.qualityLabel ? ` (${candidate.qualityLabel})` : "";
+          showToast(
+            resp.duplicate
+              ? `Already in MD Download Manager${label}`
+              : `Sent${label} to MD Download Manager`
+          );
         } else {
-          btn.textContent = "Offline";
+          btn.innerHTML = ICON_ERROR;
           btn.classList.add("err");
+          showToast("MD Download Manager is offline", true);
         }
       } catch {
-        btn.textContent = "Error";
+        btn.classList.remove("sending");
+        btn.innerHTML = ICON_ERROR;
         btn.classList.add("err");
+        showToast("Could not reach MD Download Manager", true);
       }
       setTimeout(() => {
-        btn.textContent = "↓ Download";
-        btn.classList.remove("sent", "err");
-      }, 2200);
+        btn.innerHTML = ICON_ARROW;
+        btn.classList.remove("sending", "sent", "err");
+      }, 2000);
     });
 
     document.documentElement.appendChild(btn);
     tracked.set(el, { btn });
     positionButton(el, btn);
+  }
+
+  async function refreshStreams(force = false) {
+    const now = Date.now();
+    if (!force && now - lastStreamsFetchMs < 1500) return;
+    lastStreamsFetchMs = now;
+    try {
+      const resp = await api.runtime.sendMessage({ type: "md-dm-get-streams" });
+      if (resp?.ok && Array.isArray(resp.streams)) {
+        cachedStreams = resp.streams;
+      }
+    } catch {
+      // ignore
+    }
   }
 
   const DOWNLOADABLE_EXT_RE =
@@ -298,7 +443,7 @@
     function scheduleScan(includeLinks = false) {
       if (scanScheduled) return;
       scanScheduled = true;
-      setTimeout(() => {
+      setTimeout(async () => {
         scanScheduled = false;
         if (!overlayEnabled) {
           for (const { btn } of tracked.values()) {
@@ -306,6 +451,12 @@
           }
         } else {
           const mediaEls = document.querySelectorAll("video, audio");
+          const hasUnresolvedVideo = Array.from(mediaEls).some(
+            (el) => el.tagName === "VIDEO" && !isHttpUrl(el.currentSrc) && !isHttpUrl(el.src)
+          );
+          if (hasUnresolvedVideo) {
+            await refreshStreams(includeLinks);
+          }
           for (const el of mediaEls) {
             if (!tracked.has(el)) {
               attachToMedia(el);
@@ -341,6 +492,17 @@
       attributes: true,
       attributeFilter: ["src"]
     });
+
+    // React immediately when a video starts playing or loads metadata (helps blob:/MSE players).
+    for (const evt of ["play", "playing", "loadedmetadata"]) {
+      document.addEventListener(
+        evt,
+        () => {
+          refreshStreams(true).then(() => scheduleScan(false));
+        },
+        true
+      );
+    }
 
     window.addEventListener("scroll", () => scheduleScan(false), { passive: true });
     window.addEventListener("resize", () => scheduleScan(false), { passive: true });

@@ -4,8 +4,6 @@ use std::process::Command;
 use tracing::warn;
 
 const FIREFOX_EXT_ID: &str = "md-download-manager@local";
-const SIGNED_XPI_NAME: &str = "md-download-manager-0.2.2-signed.xpi";
-const UNSIGNED_XPI_NAME: &str = "md-download-manager-0.2.2.xpi";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserKind {
@@ -134,19 +132,48 @@ pub fn detect_browsers() -> Vec<BrowserTarget> {
     targets
 }
 
-/// Sideload the browser extension into the selected browsers and return a concise summary.
-pub fn sideload_selected(selected: &[BrowserTarget]) -> (bool, String) {
+/// Download the latest extensions from GitHub (falling back to any local bundled copy)
+/// and sideload them into the selected browsers.
+pub async fn sideload_selected_latest(selected: &[BrowserTarget]) -> (bool, String) {
     if selected.is_empty() {
         return (false, "No browsers selected.".to_string());
     }
+
+    let need_firefox = selected.iter().any(|t| t.kind == BrowserKind::Firefox);
+    let need_chromium = selected.iter().any(|t| t.kind == BrowserKind::Chromium);
+    let data_dir = app_data_dir();
+
+    let fetched_xpi = if need_firefox {
+        match md_core::updater::download_latest_signed_xpi(&data_dir).await {
+            Ok(found) => found,
+            Err(err) => {
+                warn!("failed to download latest signed xpi from GitHub: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let fetched_ext_ver = if need_chromium {
+        match md_core::updater::download_extension_from_repo(&data_dir.join("extension")).await {
+            Ok(ver) => Some(ver),
+            Err(err) => {
+                warn!("failed to download latest extension files from GitHub: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let mut lines = Vec::new();
     let mut all_ok = true;
 
     for target in selected {
         let (ok, msg) = match target.kind {
-            BrowserKind::Firefox => sideload_firefox(target),
-            BrowserKind::Chromium => sideload_chromium(target),
+            BrowserKind::Firefox => sideload_firefox(target, fetched_xpi.as_ref()),
+            BrowserKind::Chromium => sideload_chromium(target, fetched_ext_ver.as_deref()),
         };
         if !ok {
             all_ok = false;
@@ -158,17 +185,34 @@ pub fn sideload_selected(selected: &[BrowserTarget]) -> (bool, String) {
     (all_ok, lines.join("\n"))
 }
 
-fn sideload_firefox(target: &BrowserTarget) -> (bool, String) {
-    let xpi_src = find_signed_xpi().or_else(find_unsigned_xpi);
-    let Some(xpi_path) = xpi_src else {
+fn sideload_firefox(
+    target: &BrowserTarget,
+    fetched_xpi: Option<&(String, PathBuf)>,
+) -> (bool, String) {
+    let xpi_resolved = fetched_xpi
+        .map(|(v, p)| (v.clone(), p.clone(), true))
+        .or_else(|| find_latest_local_xpi(true).map(|(v, p)| (v, p, false)))
+        .or_else(|| find_latest_local_xpi(false).map(|(v, p)| (v, p, false)));
+
+    let Some((ver, xpi_path, from_remote)) = xpi_resolved else {
         return (
             false,
-            format!("Extension package ({SIGNED_XPI_NAME}) not found."),
+            "Could not download signed Firefox XPI from GitHub Releases and no local copy was found."
+                .to_string(),
         );
     };
 
+    let dest_name = xpi_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| format!("md-download-manager-{ver}-signed.xpi"));
     // Copy to persistent app data folder so it stays available.
-    let staged = stage_file(&xpi_path, SIGNED_XPI_NAME).unwrap_or(xpi_path);
+    let staged = stage_file(&xpi_path, &dest_name).unwrap_or(xpi_path);
+    let source_note = if from_remote {
+        format!("Fetched v{ver} from GitHub Releases")
+    } else {
+        format!("Using local v{ver}")
+    };
 
     // Copy into any discovered profile extensions/ directories using the gecko addon ID.
     let mut copied_profiles = 0usize;
@@ -190,39 +234,57 @@ fn sideload_firefox(target: &BrowserTarget) -> (bool, String) {
         if copied_profiles > 0 {
             return (
                 true,
-                format!("Copied to {copied_profiles} profile(s) and opened in {}.", target.name),
+                format!(
+                    "{source_note}; copied to {copied_profiles} profile(s) and opened in {}.",
+                    target.name
+                ),
             );
         }
         return (
             true,
-            format!("Opened XPI in {} to finish installation.", target.name),
+            format!("{source_note}; opened XPI in {} to finish installation.", target.name),
         );
     }
 
     if copied_profiles > 0 {
         (
             true,
-            format!("Copied XPI to {copied_profiles} profile(s)."),
+            format!("{source_note}; copied XPI to {copied_profiles} profile(s)."),
         )
     } else {
         (
             false,
-            format!("Browser not found. Signed XPI saved at {}", staged.display()),
+            format!(
+                "{source_note}, but browser not found. XPI saved at {}",
+                staged.display()
+            ),
         )
     }
 }
 
-fn sideload_chromium(target: &BrowserTarget) -> (bool, String) {
-    let Some(src_dir) = find_extension_dir() else {
-        return (false, "Unpacked extension folder not found.".to_string());
-    };
-
-    let staged_dir = match stage_extension_dir(&src_dir) {
-        Ok(d) => d,
-        Err(err) => {
-            warn!("failed to stage chromium extension: {err}");
-            src_dir
-        }
+fn sideload_chromium(target: &BrowserTarget, fetched_ver: Option<&str>) -> (bool, String) {
+    let (staged_dir, source_note) = if let Some(ver) = fetched_ver {
+        (
+            app_data_dir().join("extension"),
+            format!("Fetched v{ver} from GitHub"),
+        )
+    } else {
+        let Some(src_dir) = find_extension_dir() else {
+            return (
+                false,
+                "Could not download extension from GitHub and no local copy was found.".to_string(),
+            );
+        };
+        let staged = match stage_extension_dir(&src_dir) {
+            Ok(d) => d,
+            Err(err) => {
+                warn!("failed to stage chromium extension: {err}");
+                src_dir
+            }
+        };
+        let ver = md_core::updater::read_local_extension_version(&staged)
+            .unwrap_or_else(|| "local".to_string());
+        (staged, format!("Using local v{ver}"))
     };
 
     let ext_url = match target.id.as_str() {
@@ -240,13 +302,17 @@ fn sideload_chromium(target: &BrowserTarget) -> (bool, String) {
             warn!("failed to launch {}: {err}", target.name);
             return (
                 false,
-                format!("Failed to launch {}. Load unpacked from {}", target.name, staged_dir.display()),
+                format!(
+                    "{source_note}, but failed to launch {}. Load unpacked from {}",
+                    target.name,
+                    staged_dir.display()
+                ),
             );
         }
         return (
             true,
             format!(
-                "Staged at {} and launched {} (enable Developer Mode / Load unpacked if prompted).",
+                "{source_note}; staged at {} and launched {} (enable Developer Mode / Load unpacked if prompted).",
                 staged_dir.display(),
                 target.name
             ),
@@ -256,7 +322,7 @@ fn sideload_chromium(target: &BrowserTarget) -> (bool, String) {
     (
         false,
         format!(
-            "Browser not found. Extension staged at {} — load unpacked via {}.",
+            "{source_note}, but browser not found. Extension staged at {} — load unpacked via {}.",
             staged_dir.display(),
             ext_url
         ),
@@ -342,35 +408,40 @@ fn find_extension_dir() -> Option<PathBuf> {
         .find(|p| p.join("manifest.json").exists())
 }
 
-fn find_signed_xpi() -> Option<PathBuf> {
-    find_xpi_by_name(SIGNED_XPI_NAME)
-}
-
-fn find_unsigned_xpi() -> Option<PathBuf> {
-    find_xpi_by_name(UNSIGNED_XPI_NAME)
-}
-
-fn find_xpi_by_name(name: &str) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    candidates.push(app_data_dir().join(name));
+fn find_latest_local_xpi(signed_only: bool) -> Option<(String, PathBuf)> {
+    let mut dirs_to_scan = Vec::new();
+    dirs_to_scan.push(app_data_dir());
     if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join(name));
+        dirs_to_scan.push(home);
     }
     if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent() {
-            candidates.push(dir.join(name));
-            candidates.push(dir.join("../share/md-download-manager").join(name));
-            candidates.push(dir.join("../Resources").join(name));
-            if let Some(root) = dir.parent().and_then(|p| p.parent()) {
-                candidates.push(root.join("dist").join(name));
-            }
+        && let Some(dir) = exe.parent()
+    {
+        dirs_to_scan.push(dir.to_path_buf());
+        dirs_to_scan.push(dir.join("../share/md-download-manager"));
+        dirs_to_scan.push(dir.join("../Resources"));
+        if let Some(root) = dir.parent().and_then(|p| p.parent()) {
+            dirs_to_scan.push(root.join("dist"));
         }
+    }
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("dist").join(name));
-        candidates.push(cwd.join(name));
+        dirs_to_scan.push(cwd.join("dist"));
+        dirs_to_scan.push(cwd);
     }
 
-    candidates.into_iter().find(|p| p.is_file())
+    let mut best: Option<(String, PathBuf)> = None;
+    for dir in dirs_to_scan {
+        if let Some((ver, path)) = md_core::updater::find_newest_local_xpi_in(&dir, signed_only) {
+            let replace = match &best {
+                None => true,
+                Some((best_ver, _)) => md_core::updater::is_newer_version(&ver, best_ver),
+            };
+            if replace {
+                best = Some((ver, path));
+            }
+        }
+    }
+    best
 }
 
 fn find_firefox_profiles(browser_id: &str) -> Vec<PathBuf> {

@@ -9,7 +9,21 @@ use crate::error::{CoreError, Result};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASES_API_URL: &str =
-    "https://api.github.com/repos/mjdelro/md-download-manager/releases?per_page=10";
+    "https://api.github.com/repos/mjdelro/md-download-manager/releases?per_page=20";
+pub const EXTENSION_RAW_BASE: &str =
+    "https://raw.githubusercontent.com/mjdelro/md-download-manager/main/extension";
+pub const EXTENSION_FILES: &[&str] = &[
+    "manifest.json",
+    "background.js",
+    "content.js",
+    "content.css",
+    "popup.html",
+    "popup.css",
+    "popup.js",
+    "icons/icon16.png",
+    "icons/icon48.png",
+    "icons/icon128.png",
+];
 
 #[derive(Debug, Clone)]
 pub struct UpdateAsset {
@@ -212,6 +226,262 @@ where
     Ok(dest)
 }
 
+#[derive(Debug, Clone)]
+pub struct ExtensionUpdateInfo {
+    pub local_version: Option<String>,
+    pub remote_version: Option<String>,
+    pub update_available: bool,
+    pub signed_xpi_asset: Option<UpdateAsset>,
+    pub unsigned_xpi_asset: Option<UpdateAsset>,
+}
+
+fn parse_xpi_version(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    let rest = lower.strip_prefix("md-download-manager-")?;
+    let stem = rest
+        .strip_suffix("-signed.xpi")
+        .or_else(|| rest.strip_suffix(".xpi"))?;
+    if stem.is_empty() {
+        return None;
+    }
+    Some(stem.to_string())
+}
+
+/// Read the installed extension version from `<ext_dir>/manifest.json`.
+pub fn read_local_extension_version(ext_dir: &Path) -> Option<String> {
+    let manifest_path = ext_dir.join("manifest.json");
+    let raw = std::fs::read_to_string(manifest_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("version")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
+/// Find the highest-versioned staged XPI inside `dir`.
+pub fn find_newest_local_xpi_in(dir: &Path, signed_only: bool) -> Option<(String, PathBuf)> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(String, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let lower = name.to_ascii_lowercase();
+        let is_signed = lower.ends_with("-signed.xpi");
+        let is_xpi = lower.ends_with(".xpi");
+        if signed_only && !is_signed {
+            continue;
+        }
+        if !signed_only && (!is_xpi || is_signed) {
+            continue;
+        }
+        let Some(ver) = parse_xpi_version(&name) else {
+            continue;
+        };
+        let replace = match &best {
+            None => true,
+            Some((best_ver, _)) => is_newer_version(&ver, best_ver),
+        };
+        if replace {
+            best = Some((ver, path));
+        }
+    }
+    best
+}
+
+async fn fetch_releases() -> Result<Vec<GhRelease>> {
+    let client = Client::builder()
+        .user_agent(format!("md-download-manager/{CURRENT_VERSION}"))
+        .timeout(std::time::Duration::from_secs(12))
+        .build()?;
+
+    let resp = client
+        .get(RELEASES_API_URL)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await?;
+
+    if !resp.status().is_success() {
+        return Err(CoreError::HttpStatus {
+            status: resp.status().as_u16(),
+            message: "GitHub releases request failed".to_string(),
+        });
+    }
+
+    let text = resp.text().await?;
+    serde_json::from_str(&text)
+        .map_err(|e| CoreError::InvalidConfig(format!("Failed to parse release info: {e}")))
+}
+
+fn pick_newest_xpi_asset(releases: &[GhRelease], signed_only: bool) -> Option<(String, UpdateAsset)> {
+    let mut best: Option<(String, UpdateAsset)> = None;
+    for rel in releases.iter().filter(|r| !r.draft) {
+        for a in &rel.assets {
+            let lower = a.name.to_ascii_lowercase();
+            let is_signed = lower.ends_with("-signed.xpi");
+            let is_xpi = lower.ends_with(".xpi");
+            if signed_only && !is_signed {
+                continue;
+            }
+            if !signed_only && (!is_xpi || is_signed) {
+                continue;
+            }
+            let ver = parse_xpi_version(&a.name)
+                .unwrap_or_else(|| rel.tag_name.trim_start_matches('v').to_string());
+            let replace = match &best {
+                None => true,
+                Some((best_ver, _)) => is_newer_version(&ver, best_ver),
+            };
+            if replace {
+                best = Some((
+                    ver,
+                    UpdateAsset {
+                        name: a.name.clone(),
+                        download_url: a.browser_download_url.clone(),
+                        size: a.size,
+                    },
+                ));
+            }
+        }
+    }
+    best
+}
+
+/// Download the latest extension files directly from GitHub (`main/extension`) into `dest_dir`.
+/// Returns the downloaded extension version string from `manifest.json`.
+pub async fn download_extension_from_repo(dest_dir: &Path) -> Result<String> {
+    let client = Client::builder()
+        .user_agent(format!("md-download-manager/{CURRENT_VERSION}"))
+        .timeout(std::time::Duration::from_secs(20))
+        .build()?;
+
+    let tmp_dir = dest_dir.with_file_name("extension.update-tmp");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(tmp_dir.join("icons"))?;
+
+    for rel in EXTENSION_FILES {
+        let url = format!("{EXTENSION_RAW_BASE}/{rel}");
+        let resp = client.get(&url).send().await?;
+        if !resp.status().is_success() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(CoreError::HttpStatus {
+                status: resp.status().as_u16(),
+                message: format!("Failed to fetch extension file: {rel}"),
+            });
+        }
+        let bytes = resp.bytes().await?;
+        let target = tmp_dir.join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        tokio::fs::write(&target, &bytes).await?;
+    }
+
+    let version = read_local_extension_version(&tmp_dir).ok_or_else(|| {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        CoreError::InvalidConfig("Downloaded extension manifest.json is invalid.".to_string())
+    })?;
+
+    std::fs::create_dir_all(dest_dir.join("icons"))?;
+    for rel in EXTENSION_FILES {
+        let src = tmp_dir.join(rel);
+        let dst = dest_dir.join(rel);
+        std::fs::copy(&src, &dst)?;
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    Ok(version)
+}
+
+/// Download the newest Mozilla-signed `.xpi` from GitHub Releases into `dest_dir`.
+pub async fn download_latest_signed_xpi(dest_dir: &Path) -> Result<Option<(String, PathBuf)>> {
+    let releases = fetch_releases().await?;
+    let Some((ver, asset)) = pick_newest_xpi_asset(&releases, true) else {
+        return Ok(None);
+    };
+    let path = download_update(&asset, dest_dir, |_, _| {}).await?;
+    Ok(Some((ver, path)))
+}
+
+/// Check GitHub for newer extension files / signed XPI relative to what is staged in `data_dir`.
+pub async fn check_extension_update(data_dir: &Path) -> Result<ExtensionUpdateInfo> {
+    let ext_dir = data_dir.join("extension");
+    let local_version = read_local_extension_version(&ext_dir);
+
+    let client = Client::builder()
+        .user_agent(format!("md-download-manager/{CURRENT_VERSION}"))
+        .timeout(std::time::Duration::from_secs(12))
+        .build()?;
+
+    let remote_version = match client
+        .get(format!("{EXTENSION_RAW_BASE}/manifest.json"))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp
+            .text()
+            .await
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| s.to_string())),
+        _ => None,
+    };
+
+    let releases = fetch_releases().await.unwrap_or_default();
+    let signed_xpi_asset = pick_newest_xpi_asset(&releases, true).map(|(_, a)| a);
+    let unsigned_xpi_asset = pick_newest_xpi_asset(&releases, false).map(|(_, a)| a);
+
+    let update_available = match (&remote_version, &local_version) {
+        (Some(rem), Some(loc)) => is_newer_version(rem, loc),
+        _ => false,
+    };
+
+    Ok(ExtensionUpdateInfo {
+        local_version,
+        remote_version,
+        update_available,
+        signed_xpi_asset,
+        unsigned_xpi_asset,
+    })
+}
+
+/// Automatically update staged extensions in `data_dir` when newer versions exist on GitHub.
+/// Does nothing if no extension has been staged yet.
+pub async fn sync_installed_extensions(data_dir: &Path) -> Result<Option<String>> {
+    let ext_dir = data_dir.join("extension");
+    let has_staged_ext = ext_dir.join("manifest.json").is_file();
+    let local_signed = find_newest_local_xpi_in(data_dir, true);
+
+    if !has_staged_ext && local_signed.is_none() {
+        return Ok(None);
+    }
+
+    let info = check_extension_update(data_dir).await?;
+    let mut updated_notes = Vec::new();
+
+    if has_staged_ext
+        && info.update_available
+        && let Ok(new_ver) = download_extension_from_repo(&ext_dir).await
+    {
+        updated_notes.push(format!("Browser extension updated to v{new_ver}."));
+    }
+
+    if let (Some((local_ver, _)), Some(asset)) = (&local_signed, &info.signed_xpi_asset)
+        && let Some(remote_ver) = parse_xpi_version(&asset.name)
+        && is_newer_version(&remote_ver, local_ver)
+        && download_update(asset, data_dir, |_, _| {}).await.is_ok()
+    {
+        updated_notes.push(format!("Signed Firefox XPI updated to v{remote_ver}."));
+    }
+
+    if updated_notes.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(updated_notes.join(" ")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +493,17 @@ mod tests {
         assert!(is_newer_version("0.2.1", "0.2.1-beta"));
         assert!(!is_newer_version("0.2.0-beta", "0.2.1-beta"));
         assert!(!is_newer_version("0.2.1-beta", "0.2.1-beta"));
+    }
+
+    #[test]
+    fn parse_xpi_version_extracts_signed_and_unsigned() {
+        assert_eq!(
+            parse_xpi_version("md-download-manager-0.2.2-signed.xpi").as_deref(),
+            Some("0.2.2")
+        );
+        assert_eq!(
+            parse_xpi_version("md-download-manager-0.2.3.xpi").as_deref(),
+            Some("0.2.3")
+        );
     }
 }

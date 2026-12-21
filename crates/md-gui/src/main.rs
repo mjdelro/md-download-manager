@@ -12,9 +12,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use md_core::{
-    check_for_update, download_update, expand_batch_urls, AddDownloadRequest, Category, Database,
-    DownloadManager, DownloadSnapshot, DownloadStatus, EngineConfig, RedownloadMode, SegmentState,
-    UpdateInfo, VerificationStatus, CURRENT_VERSION, DEFAULT_API_PORT,
+    check_for_update, download_update, expand_batch_urls, sync_installed_extensions,
+    AddDownloadRequest, Category, Database, DownloadManager, DownloadSnapshot, DownloadStatus,
+    EngineConfig, RedownloadMode, SegmentState, UpdateInfo, VerificationStatus, CURRENT_VERSION,
+    DEFAULT_API_PORT,
 };
 use slint::{Model, ModelRc, SharedString, VecModel};
 
@@ -331,6 +332,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let rt = Arc::clone(&runtime);
         let ui_weak = ui.as_weak();
         let info_slot = Arc::clone(&update_info_slot);
+        let ext_data_dir = data_dir.clone();
         move || {
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_update_checking(true);
@@ -339,8 +341,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let ui_w = ui_weak.clone();
             let slot = Arc::clone(&info_slot);
+            let ext_dir = ext_data_dir.clone();
             rt.spawn(async move {
-                let res = check_for_update().await;
+                let (res, ext_note) = tokio::join!(
+                    check_for_update(),
+                    async move { sync_installed_extensions(&ext_dir).await.ok().flatten() }
+                );
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(ui) = ui_w.upgrade() else {
                         return;
@@ -351,10 +357,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let avail = info.update_available;
                             ui.set_update_available(avail);
                             ui.set_update_latest_version(SharedString::from(info.latest_version.as_str()));
+                            let suffix = ext_note
+                                .as_deref()
+                                .map(|n| format!("\n{n}"))
+                                .unwrap_or_default();
                             if avail {
                                 ui.set_update_sidebar_label(SharedString::from("Update available"));
                                 ui.set_update_status_text(SharedString::from(format!(
-                                    "Version {} is available and ready to install.",
+                                    "Version {} is available and ready to install.{suffix}",
                                     info.latest_version
                                 )));
                                 if let Some(ref asset) = info.asset {
@@ -370,7 +380,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     info.current_version
                                 )));
                                 ui.set_update_status_text(SharedString::from(format!(
-                                    "You are running the latest version ({}).",
+                                    "You are running the latest version ({}).{suffix}",
                                     info.current_version
                                 )));
                                 ui.set_update_asset_name(SharedString::from(""));
@@ -379,12 +389,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             *slot.lock().unwrap() = Some(info);
                         }
                         Err(err) => {
+                            let suffix = ext_note
+                                .as_deref()
+                                .map(|n| format!("\n{n}"))
+                                .unwrap_or_default();
                             ui.set_update_sidebar_label(SharedString::from(format!(
-                                "{CURRENT_VERSION} - latest version"
+                                "{} - latest version",
+                                CURRENT_VERSION
                             )));
-                            ui.set_update_status_text(SharedString::from(
-                                "Could not check for updates right now.",
-                            ));
+                            ui.set_update_status_text(SharedString::from(format!(
+                                "Could not check for updates right now.{suffix}"
+                            )));
                             ui.set_update_error(SharedString::from(err.to_string()));
                         }
                     }
@@ -568,8 +583,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let ui_weak = ui.as_weak();
         let targets_slot = Arc::clone(&ext_targets);
+        let rt = Arc::clone(&runtime);
+        let ui_weak_cb = ui_weak.clone();
         ui.on_submit_ext_install(move || {
-            let Some(ui) = ui_weak.upgrade() else {
+            let Some(ui) = ui_weak_cb.upgrade() else {
                 return;
             };
             let selected: Vec<extensions::BrowserTarget> = targets_slot
@@ -579,10 +596,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .filter(|(_, checked)| *checked)
                 .map(|(b, _)| b.clone())
                 .collect();
-            let (ok, summary) = extensions::sideload_selected(&selected);
-            ui.set_ext_install_ok(ok);
-            ui.set_ext_install_status(SharedString::from(summary));
-            ui.set_ext_install_done(true);
+            if selected.is_empty() {
+                ui.set_ext_install_ok(false);
+                ui.set_ext_install_status(SharedString::from("No browsers selected."));
+                ui.set_ext_install_done(true);
+                return;
+            }
+            ui.set_ext_install_done(false);
+            ui.set_ext_install_ok(true);
+            ui.set_ext_install_status(SharedString::from(
+                "Downloading latest extensions from GitHub…",
+            ));
+            let ui_w = ui_weak_cb.clone();
+            rt.spawn(async move {
+                let (ok, summary) = extensions::sideload_selected_latest(&selected).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_w.upgrade() {
+                        ui.set_ext_install_ok(ok);
+                        ui.set_ext_install_status(SharedString::from(summary));
+                        ui.set_ext_install_done(true);
+                    }
+                });
+            });
         });
     }
 
