@@ -12,14 +12,50 @@
   let toastEl = null;
   const tracked = new Map(); // mediaEl -> { btn }
 
-  const ICON_ARROW =
-    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12"/><path d="M6.5 11.5L12 17l5.5-5.5"/><path d="M5 20h14"/></svg>';
-  const ICON_PENDING =
-    '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="6" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="18" cy="12" r="2"/></svg>';
-  const ICON_CHECK =
-    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
-  const ICON_ERROR =
-    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 6v8"/><circle cx="12" cy="18" r="1" fill="currentColor"/></svg>';
+  const SVG_NS = "http://www.w3.org/2000/svg";
+
+  function makeSvg(children) {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    for (const [tag, attrs] of children) {
+      const el = document.createElementNS(SVG_NS, tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        el.setAttribute(k, v);
+      }
+      svg.appendChild(el);
+    }
+    return svg;
+  }
+
+  function setButtonIcon(btn, state) {
+    let svg;
+    if (state === "pending") {
+      svg = makeSvg([
+        ["circle", { cx: "6", cy: "12", r: "2", fill: "currentColor", stroke: "none" }],
+        ["circle", { cx: "12", cy: "12", r: "2", fill: "currentColor", stroke: "none" }],
+        ["circle", { cx: "18", cy: "12", r: "2", fill: "currentColor", stroke: "none" }]
+      ]);
+    } else if (state === "sent") {
+      svg = makeSvg([["path", { d: "M5 12.5l4.5 4.5L19 7.5", "stroke-width": "2.8" }]]);
+    } else if (state === "err") {
+      svg = makeSvg([
+        ["path", { d: "M12 6v8", "stroke-width": "2.6" }],
+        ["circle", { cx: "12", cy: "18", r: "1", fill: "currentColor", stroke: "none" }]
+      ]);
+    } else {
+      svg = makeSvg([
+        ["path", { d: "M12 4v12", "stroke-width": "2.6" }],
+        ["path", { d: "M6.5 11.5L12 17l5.5-5.5", "stroke-width": "2.6" }],
+        ["path", { d: "M5 20h14", "stroke-width": "2.6" }]
+      ]);
+    }
+    btn.replaceChildren(svg);
+  }
 
   function showToast(message, isError = false) {
     if (!toastEl) {
@@ -208,7 +244,7 @@
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "md-dm-overlay-btn hidden";
-    btn.innerHTML = ICON_ARROW;
+    setButtonIcon(btn, "arrow");
     btn.setAttribute("aria-label", "Download with MD Download Manager");
     btn.title = buildButtonTitle(initialCandidate);
 
@@ -218,7 +254,7 @@
       const candidate = resolveMediaCandidate(el);
       if (!candidate) return;
 
-      btn.innerHTML = ICON_PENDING;
+      setButtonIcon(btn, "pending");
       btn.classList.add("sending");
       btn.classList.remove("sent", "err");
       try {
@@ -231,7 +267,7 @@
         });
         btn.classList.remove("sending");
         if (resp && resp.ok) {
-          btn.innerHTML = ICON_CHECK;
+          setButtonIcon(btn, "sent");
           btn.classList.add("sent");
           const label = candidate.qualityLabel ? ` (${candidate.qualityLabel})` : "";
           showToast(
@@ -240,18 +276,18 @@
               : `Sent${label} to MD Download Manager`
           );
         } else {
-          btn.innerHTML = ICON_ERROR;
+          setButtonIcon(btn, "err");
           btn.classList.add("err");
           showToast("MD Download Manager is offline", true);
         }
       } catch {
         btn.classList.remove("sending");
-        btn.innerHTML = ICON_ERROR;
+        setButtonIcon(btn, "err");
         btn.classList.add("err");
         showToast("Could not reach MD Download Manager", true);
       }
       setTimeout(() => {
-        btn.innerHTML = ICON_ARROW;
+        setButtonIcon(btn, "arrow");
         btn.classList.remove("sending", "sent", "err");
       }, 2000);
     });
@@ -418,7 +454,9 @@
     }
 
     await syncStatus();
-    setInterval(syncStatus, 5000);
+    setInterval(() => {
+      if (!document.hidden) syncStatus();
+    }, 5000);
 
     api.runtime.onMessage.addListener((msg) => {
       if (msg?.type === "md-dm-toast" && msg.message) {
@@ -493,20 +531,29 @@
       attributeFilter: ["src"]
     });
 
-    // React immediately when a video starts playing or loads metadata (helps blob:/MSE players).
+    // React when a video starts playing or loads metadata (throttled to avoid bursts).
     for (const evt of ["play", "playing", "loadedmetadata"]) {
       document.addEventListener(
         evt,
         () => {
-          refreshStreams(true).then(() => scheduleScan(false));
+          refreshStreams(false).then(() => scheduleScan(false));
         },
         true
       );
     }
 
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        syncStatus();
+        scheduleScan(true);
+      }
+    });
+
     window.addEventListener("scroll", () => scheduleScan(false), { passive: true });
     window.addEventListener("resize", () => scheduleScan(false), { passive: true });
-    setInterval(() => scheduleScan(true), 2500);
+    setInterval(() => {
+      if (!document.hidden) scheduleScan(true);
+    }, 2500);
   }
 
   init();

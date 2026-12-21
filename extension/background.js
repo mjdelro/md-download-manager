@@ -374,6 +374,13 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return true; // keep sendResponse channel open asynchronously
 });
 
+api.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
+  if (changeInfo?.status === "loading" && changeInfo.url) {
+    sniffedByTab.delete(tabId);
+    networkStreamsByTab.delete(tabId);
+  }
+});
+
 api.tabs?.onRemoved?.addListener((tabId) => {
   sniffedByTab.delete(tabId);
   networkStreamsByTab.delete(tabId);

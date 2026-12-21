@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use md_core::{
-    check_for_update, download_update, expand_batch_urls, sync_installed_extensions,
-    AddDownloadRequest, Category, Database, DownloadManager, DownloadSnapshot, DownloadStatus,
-    EngineConfig, RedownloadMode, SegmentState, UpdateInfo, VerificationStatus, CURRENT_VERSION,
+    check_for_update_with_extensions, download_update, expand_batch_urls, AddDownloadRequest,
+    Category, Database, DownloadManager, DownloadSnapshot, DownloadStatus, EngineConfig,
+    RedownloadMode, SegmentState, UpdateInfo, VerificationStatus, CURRENT_VERSION,
     DEFAULT_API_PORT,
 };
 use slint::{Model, ModelRc, SharedString, VecModel};
@@ -343,10 +343,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let slot = Arc::clone(&info_slot);
             let ext_dir = ext_data_dir.clone();
             rt.spawn(async move {
-                let (res, ext_note) = tokio::join!(
-                    check_for_update(),
-                    async move { sync_installed_extensions(&ext_dir).await.ok().flatten() }
-                );
+                let (res, ext_note) = check_for_update_with_extensions(&ext_dir).await;
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(ui) = ui_w.upgrade() else {
                         return;

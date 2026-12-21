@@ -29,10 +29,10 @@ pub use models::{
 };
 pub use speed::SpeedLimiter;
 pub use updater::{
-    check_extension_update, check_for_update, download_extension_from_repo,
-    download_latest_signed_xpi, download_update, find_newest_local_xpi_in, is_newer_version,
-    read_local_extension_version, sync_installed_extensions, ExtensionUpdateInfo, UpdateAsset,
-    UpdateInfo, CURRENT_VERSION,
+    check_extension_update, check_for_update, check_for_update_with_extensions,
+    download_extension_from_repo, download_latest_signed_xpi, download_update,
+    find_newest_local_xpi_in, is_newer_version, read_local_extension_version,
+    sync_installed_extensions, ExtensionUpdateInfo, UpdateAsset, UpdateInfo, CURRENT_VERSION,
 };
 pub use verify::{
     check_segments_contiguous, compute_file_hashes, compute_file_sha256, normalize_sha256,

@@ -1,11 +1,26 @@
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use futures_util::future::try_join_all;
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 
 use crate::error::{CoreError, Result};
+
+fn updater_client() -> Result<&'static Client> {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let client = Client::builder()
+        .user_agent(format!("md-download-manager/{CURRENT_VERSION}"))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .build()?;
+    let _ = CLIENT.set(client);
+    Ok(CLIENT.get().expect("updater client initialized"))
+}
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASES_API_URL: &str =
@@ -125,32 +140,9 @@ fn pick_platform_asset(assets: &[GhAsset]) -> Option<UpdateAsset> {
         })
 }
 
-/// Query GitHub Releases for the newest version (including beta pre-releases).
-pub async fn check_for_update() -> Result<UpdateInfo> {
-    let client = Client::builder()
-        .user_agent(format!("md-download-manager/{CURRENT_VERSION}"))
-        .timeout(std::time::Duration::from_secs(12))
-        .build()?;
-
-    let resp = client
-        .get(RELEASES_API_URL)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        return Err(CoreError::HttpStatus {
-            status: resp.status().as_u16(),
-            message: "GitHub releases request failed".to_string(),
-        });
-    }
-
-    let text = resp.text().await?;
-    let releases: Vec<GhRelease> = serde_json::from_str(&text)
-        .map_err(|e| CoreError::InvalidConfig(format!("Failed to parse release info: {e}")))?;
-
+fn build_update_info(releases: &[GhRelease]) -> Result<UpdateInfo> {
     let latest = releases
-        .into_iter()
+        .iter()
         .filter(|r| !r.draft)
         .max_by(|a, b| {
             let va = parse_version(&a.tag_name).unwrap_or((0, 0, 0, 0, 0));
@@ -166,12 +158,40 @@ pub async fn check_for_update() -> Result<UpdateInfo> {
     Ok(UpdateInfo {
         current_version: CURRENT_VERSION.to_string(),
         latest_version,
-        tag_name: latest.tag_name,
-        release_url: latest.html_url.unwrap_or_default(),
-        notes: latest.body.unwrap_or_default().trim().to_string(),
+        tag_name: latest.tag_name.clone(),
+        release_url: latest.html_url.clone().unwrap_or_default(),
+        notes: latest.body.clone().unwrap_or_default().trim().to_string(),
         update_available,
         asset,
     })
+}
+
+/// Query GitHub Releases for the newest version (including beta pre-releases).
+pub async fn check_for_update() -> Result<UpdateInfo> {
+    let releases = fetch_releases().await?;
+    build_update_info(&releases)
+}
+
+/// Check app updates and sync staged browser extensions using a single GitHub Releases request.
+pub async fn check_for_update_with_extensions(data_dir: &Path) -> (Result<UpdateInfo>, Option<String>) {
+    match fetch_releases().await {
+        Ok(releases) => {
+            let app_res = build_update_info(&releases);
+            let ext_note = sync_installed_extensions_with_releases(data_dir, &releases)
+                .await
+                .ok()
+                .flatten();
+            (app_res, ext_note)
+        }
+        Err(err) => {
+            // Still allow extension repo sync even if releases API is rate-limited.
+            let ext_note = sync_installed_extensions_with_releases(data_dir, &[])
+                .await
+                .ok()
+                .flatten();
+            (Err(err), ext_note)
+        }
+    }
 }
 
 /// Download a release asset into `dest_dir` with progress callbacks.
@@ -183,13 +203,10 @@ pub async fn download_update<F>(
 where
     F: FnMut(u64, u64),
 {
-    std::fs::create_dir_all(dest_dir)?;
+    tokio::fs::create_dir_all(dest_dir).await?;
     let dest = dest_dir.join(&asset.name);
 
-    let client = Client::builder()
-        .user_agent(format!("md-download-manager/{CURRENT_VERSION}"))
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .build()?;
+    let client = updater_client()?;
 
     let resp = client.get(&asset.download_url).send().await?;
     if !resp.status().is_success() {
@@ -291,13 +308,11 @@ pub fn find_newest_local_xpi_in(dir: &Path, signed_only: bool) -> Option<(String
 }
 
 async fn fetch_releases() -> Result<Vec<GhRelease>> {
-    let client = Client::builder()
-        .user_agent(format!("md-download-manager/{CURRENT_VERSION}"))
-        .timeout(std::time::Duration::from_secs(12))
-        .build()?;
+    let client = updater_client()?;
 
     let resp = client
         .get(RELEASES_API_URL)
+        .timeout(std::time::Duration::from_secs(12))
         .header("Accept", "application/vnd.github+json")
         .send()
         .await?;
@@ -348,48 +363,63 @@ fn pick_newest_xpi_asset(releases: &[GhRelease], signed_only: bool) -> Option<(S
     best
 }
 
-/// Download the latest extension files directly from GitHub (`main/extension`) into `dest_dir`.
+/// Download the latest extension files concurrently from GitHub (`main/extension`) into `dest_dir`.
 /// Returns the downloaded extension version string from `manifest.json`.
 pub async fn download_extension_from_repo(dest_dir: &Path) -> Result<String> {
-    let client = Client::builder()
-        .user_agent(format!("md-download-manager/{CURRENT_VERSION}"))
-        .timeout(std::time::Duration::from_secs(20))
-        .build()?;
+    let client = updater_client()?;
 
-    let tmp_dir = dest_dir.with_file_name("extension.update-tmp");
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(tmp_dir.join("icons"))?;
-
-    for rel in EXTENSION_FILES {
+    let fetched = try_join_all(EXTENSION_FILES.iter().map(|rel| async move {
         let url = format!("{EXTENSION_RAW_BASE}/{rel}");
-        let resp = client.get(&url).send().await?;
+        let resp = client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await?;
         if !resp.status().is_success() {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err(CoreError::HttpStatus {
                 status: resp.status().as_u16(),
                 message: format!("Failed to fetch extension file: {rel}"),
             });
         }
         let bytes = resp.bytes().await?;
+        Ok::<(&str, Vec<u8>), CoreError>((*rel, bytes.to_vec()))
+    }))
+    .await?;
+
+    let manifest_bytes = fetched
+        .iter()
+        .find(|(rel, _)| *rel == "manifest.json")
+        .map(|(_, b)| b)
+        .ok_or_else(|| {
+            CoreError::InvalidConfig("Downloaded extension missing manifest.json.".to_string())
+        })?;
+    let version = serde_json::from_slice::<serde_json::Value>(manifest_bytes)
+        .ok()
+        .and_then(|v| {
+            v.get("version")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string())
+        })
+        .ok_or_else(|| {
+            CoreError::InvalidConfig("Downloaded extension manifest.json is invalid.".to_string())
+        })?;
+
+    let tmp_dir = dest_dir.with_file_name("extension.update-tmp");
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    tokio::fs::create_dir_all(tmp_dir.join("icons")).await?;
+    for (rel, bytes) in &fetched {
         let target = tmp_dir.join(rel);
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
+            tokio::fs::create_dir_all(parent).await?;
         }
-        tokio::fs::write(&target, &bytes).await?;
+        tokio::fs::write(&target, bytes).await?;
     }
 
-    let version = read_local_extension_version(&tmp_dir).ok_or_else(|| {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        CoreError::InvalidConfig("Downloaded extension manifest.json is invalid.".to_string())
-    })?;
-
-    std::fs::create_dir_all(dest_dir.join("icons"))?;
+    tokio::fs::create_dir_all(dest_dir.join("icons")).await?;
     for rel in EXTENSION_FILES {
-        let src = tmp_dir.join(rel);
-        let dst = dest_dir.join(rel);
-        std::fs::copy(&src, &dst)?;
+        tokio::fs::copy(tmp_dir.join(rel), dest_dir.join(rel)).await?;
     }
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 
     Ok(version)
 }
@@ -404,31 +434,33 @@ pub async fn download_latest_signed_xpi(dest_dir: &Path) -> Result<Option<(Strin
     Ok(Some((ver, path)))
 }
 
-/// Check GitHub for newer extension files / signed XPI relative to what is staged in `data_dir`.
-pub async fn check_extension_update(data_dir: &Path) -> Result<ExtensionUpdateInfo> {
-    let ext_dir = data_dir.join("extension");
-    let local_version = read_local_extension_version(&ext_dir);
-
-    let client = Client::builder()
-        .user_agent(format!("md-download-manager/{CURRENT_VERSION}"))
-        .timeout(std::time::Duration::from_secs(12))
-        .build()?;
-
-    let remote_version = match client
+async fn fetch_remote_extension_version() -> Option<String> {
+    let client = updater_client().ok()?;
+    let resp = client
         .get(format!("{EXTENSION_RAW_BASE}/manifest.json"))
+        .timeout(std::time::Duration::from_secs(12))
         .send()
         .await
-    {
-        Ok(resp) if resp.status().is_success() => resp
-            .text()
-            .await
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| s.to_string())),
-        _ => None,
-    };
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = resp.text().await.ok()?;
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| {
+            v.get("version")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string())
+        })
+}
 
+/// Check GitHub for newer extension files / signed XPI relative to what is staged in `data_dir`.
+pub async fn check_extension_update(data_dir: &Path) -> Result<ExtensionUpdateInfo> {
     let releases = fetch_releases().await.unwrap_or_default();
+    let ext_dir = data_dir.join("extension");
+    let local_version = read_local_extension_version(&ext_dir);
+    let remote_version = fetch_remote_extension_version().await;
     let signed_xpi_asset = pick_newest_xpi_asset(&releases, true).map(|(_, a)| a);
     let unsigned_xpi_asset = pick_newest_xpi_asset(&releases, false).map(|(_, a)| a);
 
@@ -446,9 +478,10 @@ pub async fn check_extension_update(data_dir: &Path) -> Result<ExtensionUpdateIn
     })
 }
 
-/// Automatically update staged extensions in `data_dir` when newer versions exist on GitHub.
-/// Does nothing if no extension has been staged yet.
-pub async fn sync_installed_extensions(data_dir: &Path) -> Result<Option<String>> {
+async fn sync_installed_extensions_with_releases(
+    data_dir: &Path,
+    releases: &[GhRelease],
+) -> Result<Option<String>> {
     let ext_dir = data_dir.join("extension");
     let has_staged_ext = ext_dir.join("manifest.json").is_file();
     let local_signed = find_newest_local_xpi_in(data_dir, true);
@@ -457,20 +490,23 @@ pub async fn sync_installed_extensions(data_dir: &Path) -> Result<Option<String>
         return Ok(None);
     }
 
-    let info = check_extension_update(data_dir).await?;
     let mut updated_notes = Vec::new();
 
-    if has_staged_ext
-        && info.update_available
-        && let Ok(new_ver) = download_extension_from_repo(&ext_dir).await
-    {
-        updated_notes.push(format!("Browser extension updated to v{new_ver}."));
+    if has_staged_ext {
+        let local_ver = read_local_extension_version(&ext_dir);
+        let remote_ver = fetch_remote_extension_version().await;
+        if let (Some(rem), Some(loc)) = (&remote_ver, &local_ver)
+            && is_newer_version(rem, loc)
+            && let Ok(new_ver) = download_extension_from_repo(&ext_dir).await
+        {
+            updated_notes.push(format!("Browser extension updated to v{new_ver}."));
+        }
     }
 
-    if let (Some((local_ver, _)), Some(asset)) = (&local_signed, &info.signed_xpi_asset)
-        && let Some(remote_ver) = parse_xpi_version(&asset.name)
+    if let (Some((local_ver, _)), Some((remote_ver, asset))) =
+        (&local_signed, pick_newest_xpi_asset(releases, true))
         && is_newer_version(&remote_ver, local_ver)
-        && download_update(asset, data_dir, |_, _| {}).await.is_ok()
+        && download_update(&asset, data_dir, |_, _| {}).await.is_ok()
     {
         updated_notes.push(format!("Signed Firefox XPI updated to v{remote_ver}."));
     }
@@ -480,6 +516,13 @@ pub async fn sync_installed_extensions(data_dir: &Path) -> Result<Option<String>
     } else {
         Ok(Some(updated_notes.join(" ")))
     }
+}
+
+/// Automatically update staged extensions in `data_dir` when newer versions exist on GitHub.
+/// Does nothing if no extension has been staged yet.
+pub async fn sync_installed_extensions(data_dir: &Path) -> Result<Option<String>> {
+    let releases = fetch_releases().await.unwrap_or_default();
+    sync_installed_extensions_with_releases(data_dir, &releases).await
 }
 
 #[cfg(test)]
