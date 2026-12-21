@@ -184,6 +184,96 @@ component IconActionButton inherits Rectangle {
     }
 }
 
+component CategoryIcon inherits Rectangle {
+    in property <string> category; // "Music" | "Video" | "Programs" | "Documents" | "Compressed" | "General"
+    in property <color> tint: Palette.text-muted;
+
+    width: 14px;
+    height: 14px;
+
+    // Eighth note for Music
+    if root.category == "Music": Path {
+        width: 13px;
+        height: 13px;
+        x: 0.5px;
+        y: 0.5px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M 7 2 L 7 11.2 C 6.4 10.7 5.5 10.5 4.6 10.7 C 3.1 11.1 2.2 12.4 2.5 13.6 C 2.9 14.8 4.4 15.3 5.9 14.9 C 7.2 14.5 8.1 13.5 8.1 12.4 L 8.1 5.2 L 13 6.5 L 13 3.6 Z";
+        fill: root.tint;
+    }
+
+    // Film strip for Video
+    if root.category == "Video": Path {
+        width: 13px;
+        height: 13px;
+        x: 0.5px;
+        y: 0.5px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M 1.5 3 L 14.5 3 L 14.5 13 L 1.5 13 Z M 4.5 3 L 4.5 13 M 11.5 3 L 11.5 13 M 1.5 6.3 L 4.5 6.3 M 1.5 9.7 L 4.5 9.7 M 11.5 6.3 L 14.5 6.3 M 11.5 9.7 L 14.5 9.7";
+        stroke: root.tint;
+        stroke-width: 1.3px;
+        fill: transparent;
+    }
+
+    // Gear for Programs
+    if root.category == "Programs": Path {
+        width: 13px;
+        height: 13px;
+        x: 0.5px;
+        y: 0.5px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M 6.8 1.5 L 9.2 1.5 L 9.6 3.5 C 10.1 3.7 10.6 4 11 4.3 L 12.9 3.6 L 14.1 5.7 L 12.6 7 C 12.7 7.7 12.7 8.3 12.6 9 L 14.1 10.3 L 12.9 12.4 L 11 11.7 C 10.6 12 10.1 12.3 9.6 12.5 L 9.2 14.5 L 6.8 14.5 L 6.4 12.5 C 5.9 12.3 5.4 12 5 11.7 L 3.1 12.4 L 1.9 10.3 L 3.4 9 C 3.3 8.3 3.3 7.7 3.4 7 L 1.9 5.7 L 3.1 3.6 L 5 4.3 C 5.4 4 5.9 3.7 6.4 3.5 Z M 8 5.6 A 2.4 2.4 0 1 0 8 10.4 A 2.4 2.4 0 1 0 8 5.6 Z";
+        stroke: root.tint;
+        stroke-width: 1.2px;
+        fill: transparent;
+    }
+
+    // Document page for Documents
+    if root.category == "Documents": Path {
+        width: 13px;
+        height: 13px;
+        x: 0.5px;
+        y: 0.5px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M 3.5 1.8 L 9.6 1.8 L 12.8 5 L 12.8 14.2 L 3.5 14.2 Z M 9.5 1.8 L 9.5 5.1 L 12.8 5.1 M 5.5 8 L 10.8 8 M 5.5 10.6 L 10.8 10.6 M 5.5 12.6 L 8.8 12.6";
+        stroke: root.tint;
+        stroke-width: 1.25px;
+        fill: transparent;
+    }
+
+    // Archive box for Compressed
+    if root.category == "Compressed": Path {
+        width: 13px;
+        height: 13px;
+        x: 0.5px;
+        y: 0.5px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M 2.5 2.5 L 13.5 2.5 L 13.5 5.5 L 2.5 5.5 Z M 3.5 5.5 L 12.5 5.5 L 12.5 13.5 L 3.5 13.5 Z M 6.4 8.5 L 9.6 8.5";
+        stroke: root.tint;
+        stroke-width: 1.3px;
+        fill: transparent;
+    }
+
+    // Circle for General / uncategorized
+    if root.category != "Music" && root.category != "Video" && root.category != "Programs" && root.category != "Documents" && root.category != "Compressed": Path {
+        width: 12px;
+        height: 12px;
+        x: 1px;
+        y: 1px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M 8 2.5 A 5.5 5.5 0 1 0 8 13.5 A 5.5 5.5 0 1 0 8 2.5 Z";
+        stroke: root.tint;
+        stroke-width: 1.5px;
+        fill: transparent;
+    }
+}
+
 component SmallActionButton inherits Rectangle {
     in property <string> label;
     in property <color> tint: Palette.text;
@@ -1024,9 +1114,15 @@ export component MainWindow inherits Window {
                                                 min-width: 0px;
 
                                                 HorizontalLayout {
-                                                    spacing: 8px;
+                                                    spacing: 7px;
                                                     horizontal-stretch: 1;
                                                     min-width: 0px;
+
+                                                    CategoryIcon {
+                                                        y: (parent.height - self.height) / 2;
+                                                        category: item.category;
+                                                        tint: item.status == "downloading" ? Palette.accent : Palette.text-muted;
+                                                    }
 
                                                     Text {
                                                         horizontal-stretch: 1;
