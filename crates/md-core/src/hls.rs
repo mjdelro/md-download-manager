@@ -114,7 +114,7 @@ where
 
     let mut last_tick = Instant::now();
     let mut window_bytes: u64 = 0;
-    let mut speed_bps: u64;
+    let mut speed_bps: u64 = 0;
 
     // Fetch up to 8 HLS segments concurrently while writing in exact playback order.
     const HLS_CONCURRENCY: usize = 8;
@@ -158,7 +158,12 @@ where
 
         if last_tick.elapsed() >= Duration::from_millis(180) || done_segs == total_segs {
             let dt = last_tick.elapsed().as_secs_f64().max(0.01);
-            speed_bps = (window_bytes as f64 / dt) as u64;
+            let sample_bps = (window_bytes as f64 / dt) as u64;
+            speed_bps = if speed_bps == 0 {
+                sample_bps
+            } else {
+                ((speed_bps as f64) * 0.70 + (sample_bps as f64) * 0.30) as u64
+            };
             window_bytes = 0;
             last_tick = Instant::now();
             emit_hls_snapshot(&on_snapshot, &record, speed_bps, HLS_CONCURRENCY);

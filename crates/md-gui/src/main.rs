@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use md_core::{
     check_for_update_with_extensions, download_update, expand_batch_urls, AddDownloadRequest,
     Category, Database, DownloadManager, DownloadSnapshot, DownloadStatus, EngineConfig,
-    RedownloadMode, SegmentState, UpdateInfo, VerificationStatus, CURRENT_VERSION,
+    EtaTracker, RedownloadMode, SegmentState, UpdateInfo, VerificationStatus, CURRENT_VERSION,
     DEFAULT_API_PORT,
 };
 use slint::{Model, ModelRc, SharedString, VecModel};
@@ -35,6 +35,7 @@ struct UiModels {
     row_sigs: Vec<u64>,
     segments: Rc<VecModel<SegmentItem>>,
     last_seg_sig: u64,
+    eta_tracker: EtaTracker,
 }
 
 impl UiModels {
@@ -45,6 +46,7 @@ impl UiModels {
             row_sigs: Vec::new(),
             segments: Rc::new(VecModel::default()),
             last_seg_sig: 0,
+            eta_tracker: EtaTracker::new(),
         }
     }
 
@@ -1340,11 +1342,33 @@ fn refresh_ui(
         if sort_asc { ord } else { ord.reverse() }
     });
 
+    let mut m = models.borrow_mut();
+
+    let now = Instant::now();
+    let active_ids: std::collections::HashSet<&str> = filtered_snaps
+        .iter()
+        .filter(|s| s.status == DownloadStatus::Downloading)
+        .map(|s| s.id.as_str())
+        .collect();
+    m.eta_tracker.prune(&active_ids);
+
     use std::hash::{Hash, Hasher};
     let new_ids: Vec<String> = filtered_snaps.iter().map(|s| s.id.clone()).collect();
-    let new_sigs: Vec<u64> = filtered_snaps
+    let eta_values: Vec<Option<u64>> = filtered_snaps
         .iter()
         .map(|s| {
+            if s.status == DownloadStatus::Downloading {
+                m.eta_tracker
+                    .update(&s.id, s.downloaded_bytes, s.total_bytes, s.speed_bps, now)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let new_sigs: Vec<u64> = filtered_snaps
+        .iter()
+        .zip(eta_values.iter())
+        .map(|(s, eta)| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             s.id.hash(&mut h);
             s.filename.hash(&mut h);
@@ -1352,6 +1376,7 @@ fn refresh_ui(
             s.downloaded_bytes.hash(&mut h);
             s.total_bytes.hash(&mut h);
             s.speed_bps.hash(&mut h);
+            eta.hash(&mut h);
             s.active_connections.hash(&mut h);
             s.verification_status.as_str().hash(&mut h);
             s.error_message.hash(&mut h);
@@ -1359,7 +1384,7 @@ fn refresh_ui(
         })
         .collect();
 
-    let to_item = |s: &DownloadSnapshot| DownloadItem {
+    let to_item = |s: &DownloadSnapshot, eta_secs: Option<u64>| DownloadItem {
         id: SharedString::from(s.id.as_str()),
         filename: SharedString::from(s.filename.as_str()),
         url: SharedString::from(s.url.as_str()),
@@ -1371,7 +1396,7 @@ fn refresh_ui(
             None => format_bytes(s.downloaded_bytes),
         }),
         speed_text: SharedString::from(format_speed(s.speed_bps)),
-        eta_text: SharedString::from(format_eta(s.eta_secs())),
+        eta_text: SharedString::from(format_eta(eta_secs)),
         connections: s.active_connections as i32,
         progress: s.progress_fraction(),
         error_message: SharedString::from(s.error_message.as_deref().unwrap_or("")),
@@ -1384,18 +1409,25 @@ fn refresh_ui(
             && s.verification_status != VerificationStatus::Verifying,
     };
 
-    let mut m = models.borrow_mut();
-
     // O(active) diffing: skip allocating SharedStrings and calling set_row_data for unchanged rows.
     if m.download_ids == new_ids && m.downloads.row_count() == filtered_snaps.len() {
-        for (idx, (s, &sig)) in filtered_snaps.iter().zip(new_sigs.iter()).enumerate() {
+        for (idx, ((s, &eta), &sig)) in filtered_snaps
+            .iter()
+            .zip(eta_values.iter())
+            .zip(new_sigs.iter())
+            .enumerate()
+        {
             if m.row_sigs.get(idx).copied() != Some(sig) {
-                m.downloads.set_row_data(idx, to_item(s));
+                m.downloads.set_row_data(idx, to_item(s, eta));
             }
         }
         m.row_sigs = new_sigs;
     } else {
-        let items: Vec<DownloadItem> = filtered_snaps.into_iter().map(to_item).collect();
+        let items: Vec<DownloadItem> = filtered_snaps
+            .into_iter()
+            .zip(eta_values)
+            .map(|(s, eta)| to_item(s, eta))
+            .collect();
         m.download_ids = new_ids;
         m.row_sigs = new_sigs;
         m.downloads.set_vec(items);

@@ -27,7 +27,7 @@ pub use models::{
     QueueRecord, RequestHeaders, ScheduleRule, SegmentRecord, SegmentSnapshot, SegmentState,
     VerificationStatus,
 };
-pub use speed::SpeedLimiter;
+pub use speed::{EtaTracker, SpeedLimiter};
 pub use updater::{
     check_extension_update, check_for_update, check_for_update_with_extensions,
     download_extension_from_repo, download_latest_signed_xpi, download_update,
