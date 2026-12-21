@@ -364,7 +364,12 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     .then((data) => {
       desktopOnline = true;
       updateBadge().catch(() => {});
-      sendResponse({ ok: true, duplicate: Boolean(data?.duplicate) });
+      const isDuplicate = Boolean(data?.duplicate);
+      if (!isDuplicate) {
+        const label = sanitizeFilename(msg.filename) || extractFilename(null, msg.url) || "download";
+        notify("MD Download Manager", `Grabbed "${label}"`);
+      }
+      sendResponse({ ok: true, duplicate: isDuplicate });
     })
     .catch((err) => {
       desktopOnline = false;
@@ -545,11 +550,9 @@ if (api.webRequest?.onHeadersReceived) {
         const referer = details.originUrl || details.documentUrl || undefined;
         sendToDesktop({ url: details.url, filename, referer })
           .then((data) => {
-            if (data?.duplicate) {
-              notifyActiveTabToast(`"${filename}" is already in MD Download Manager`);
-            } else {
-              notifyActiveTabToast(`Sent "${filename}" to MD Download Manager`);
-            }
+            if (data?.duplicate) return;
+            notify("MD Download Manager", `Grabbed "${filename}"`);
+            notifyActiveTabToast(`Grabbed "${filename}"`);
           })
           .catch(() => {
             notifyActiveTabToast("Could not reach MD Download Manager", true);
@@ -610,12 +613,16 @@ api.downloads.onCreated.addListener(async (item) => {
       pendingEraseIds.delete(item.id);
       api.downloads.erase?.({ id: item.id }).catch(() => {});
     }, 300);
-    await sendToDesktop({
+    const data = await sendToDesktop({
       url: targetUrl,
       filename,
       referer: item.referrer || undefined
     });
-    await notifyActiveTabToast(`Sent "${filename || "download"}" to MD Download Manager`);
+    if (!data?.duplicate) {
+      const label = filename || "download";
+      notify("MD Download Manager", `Grabbed "${label}"`);
+      await notifyActiveTabToast(`Grabbed "${label}"`);
+    }
   } catch (err) {
     console.warn("[MD-DM] handoff failed:", err);
   }

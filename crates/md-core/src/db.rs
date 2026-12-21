@@ -298,6 +298,16 @@ impl Database {
         Ok(())
     }
 
+    pub fn touch_download_created_at(&self, id: &str, now: DateTime<Utc>) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let ts = now.to_rfc3339();
+        conn.execute(
+            "UPDATE downloads SET created_at = ?2, updated_at = ?2 WHERE id = ?1",
+            params![id, ts],
+        )?;
+        Ok(())
+    }
+
     pub fn update_progress(
         &self,
         id: &str,

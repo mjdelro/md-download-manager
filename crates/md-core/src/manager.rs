@@ -226,9 +226,20 @@ impl DownloadManager {
     pub fn add_download(&self, req: AddDownloadRequest) -> Result<DownloadRecord> {
         let parsed = Url::parse(&req.url)?;
         if !req.allow_duplicate
-            && let Some(existing_id) = self.find_duplicate_url(&req.url) {
-                return Err(CoreError::DuplicateUrl { existing_id });
+            && let Some(existing_id) = self.find_duplicate_url(&req.url)
+        {
+            let now = Utc::now();
+            self.db.touch_download_created_at(&existing_id, now)?;
+            if let Some(snap) = self
+                .snapshots_map
+                .lock()
+                .expect("snapshots mutex poisoned")
+                .get_mut(&existing_id)
+            {
+                snap.created_at = now;
             }
+            return Err(CoreError::DuplicateUrl { existing_id });
+        }
         let host = parsed.host_str().unwrap_or("unknown").to_lowercase();
         let queue_id = req
             .queue_id

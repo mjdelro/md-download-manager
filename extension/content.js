@@ -269,12 +269,10 @@
         if (resp && resp.ok) {
           setButtonIcon(btn, "sent");
           btn.classList.add("sent");
-          const label = candidate.qualityLabel ? ` (${candidate.qualityLabel})` : "";
-          showToast(
-            resp.duplicate
-              ? `Already in MD Download Manager${label}`
-              : `Sent${label} to MD Download Manager`
-          );
+          if (!resp.duplicate) {
+            const label = candidate.qualityLabel ? ` (${candidate.qualityLabel})` : "";
+            showToast(`Grabbed${label} with MD Download Manager`);
+          }
         } else {
           setButtonIcon(btn, "err");
           btn.classList.add("err");
@@ -428,7 +426,9 @@
             pageCookie: document.cookie || ""
           });
           if (resp && resp.ok) {
-            showToast(`Sent "${filename}" to MD Download Manager`);
+            if (!resp.duplicate) {
+              showToast(`Grabbed "${filename}"`);
+            }
           } else {
             showToast("MD Download Manager is offline", true);
           }

@@ -617,7 +617,9 @@ async fn duplicate_url_detection_and_host_rules() {
     assert_eq!(first.max_connections, 4);
     assert_eq!(first.referer.as_deref(), Some("https://example.com/"));
 
-    // Same URL without fragment must trigger DuplicateUrl
+    // Same URL without fragment triggers DuplicateUrl and bumps created_at while keeping the original entry.
+    let before_dup = first.created_at;
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
     let dup = mgr.add_download(AddDownloadRequest {
         url: "https://cdn.example.com/file.bin".to_string(),
         save_dir: dir.path().to_path_buf(),
@@ -633,6 +635,13 @@ async fn duplicate_url_detection_and_host_rules() {
         start_immediately: false,
     });
     assert!(matches!(dup, Err(md_core::CoreError::DuplicateUrl { .. })));
+    let after_dup = mgr
+        .list_snapshots()
+        .into_iter()
+        .find(|s| s.id == first.id)
+        .unwrap();
+    assert!(after_dup.created_at > before_dup);
+    assert_eq!(after_dup.filename, first.filename);
 
     // Explicitly allowing duplicates succeeds
     let allowed = mgr.add_download(AddDownloadRequest {
