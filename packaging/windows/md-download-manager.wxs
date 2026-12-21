@@ -1,4 +1,5 @@
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Name="MD Download Manager"
            Manufacturer="mjdelro"
            Version="$(Version)"
@@ -10,11 +11,56 @@
     <Icon Id="AppIcon.ico" SourceFile="assets\logo.ico" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
 
+    <!-- Default installer checkbox selections (1 = checked, unset = unchecked) -->
+    <Property Id="ADD_DESKTOP_SHORTCUT" Value="1" />
+    <Property Id="OPEN_ON_BOOT" Value="1" />
+    <Property Id="MINIMIZE_TO_TRAY" Value="1" />
+
+    <!-- Interactive Setup Wizard (Options -> Confirm/Install -> Progress -> Finish) -->
+    <ui:WixUI Id="WixUI_Minimal" />
+    <UI>
+      <Dialog Id="MdOptionsDlg" Width="370" Height="270" Title="MD Download Manager Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}MD Download Manager Setup" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="310" Height="15" Transparent="yes" NoPrefix="yes" Text="Choose shortcuts and startup preferences, then click Install." />
+
+        <Control Id="DesktopCheckBox" Type="CheckBox" X="25" Y="74" Width="320" Height="18"
+                 Property="ADD_DESKTOP_SHORTCUT" CheckBoxValue="1"
+                 Text="Add shortcut to Desktop" />
+
+        <Control Id="OpenOnBootCheckBox" Type="CheckBox" X="25" Y="104" Width="320" Height="18"
+                 Property="OPEN_ON_BOOT" CheckBoxValue="1"
+                 Text="Open MD Download Manager on boot" />
+
+        <Control Id="MinimizeToTrayCheckBox" Type="CheckBox" X="45" Y="130" Width="300" Height="18"
+                 Property="MINIMIZE_TO_TRAY" CheckBoxValue="1"
+                 Text="Minimize to tray on boot">
+          <Condition Action="enable">OPEN_ON_BOOT = 1</Condition>
+          <Condition Action="disable">OPEN_ON_BOOT &lt;&gt; 1</Condition>
+        </Control>
+
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="InstallBtn" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Install">
+          <Publish Event="EndDialog" Value="Return" Order="1" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" Order="1" />
+        </Control>
+      </Dialog>
+
+      <InstallUISequence>
+        <Show Dialog="MdOptionsDlg" Before="ProgressDlg" Condition="NOT Installed" />
+      </InstallUISequence>
+    </UI>
+
     <Feature Id="MainFeature" Title="MD Download Manager" Level="1">
       <ComponentGroupRef Id="AppComponents" />
       <ComponentGroupRef Id="ExtensionComponents" />
       <ComponentRef Id="StartMenuShortcut" />
       <ComponentRef Id="DesktopShortcut" />
+      <ComponentRef Id="OpenOnBootMinimized" />
+      <ComponentRef Id="OpenOnBootNormal" />
     </Feature>
 
     <StandardDirectory Id="LocalAppDataFolder">
@@ -70,7 +116,8 @@
       <RegistryValue Root="HKCU" Key="Software\MDDownloadManager" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
     </Component>
 
-    <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="9E1F3A5B-7C2D-4F6E-8A1B-3C5D7E9F0A2B">
+    <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="9E1F3A5B-7C2D-4F6E-8A1B-3C5D7E9F0A2B"
+               Condition="ADD_DESKTOP_SHORTCUT = 1">
       <Shortcut Id="DesktopShortcutEntry"
                 Name="MD Download Manager"
                 Description="Fast native multi-connection download manager"
@@ -78,6 +125,26 @@
                 WorkingDirectory="INSTALLFOLDER"
                 Icon="AppIcon.ico" />
       <RegistryValue Root="HKCU" Key="Software\MDDownloadManager" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Component Id="OpenOnBootMinimized" Directory="INSTALLFOLDER" Guid="C4D5E6F7-8A9B-4C0D-1E2F-3A4B5C6D7E8F"
+               Condition="OPEN_ON_BOOT = 1 AND MINIMIZE_TO_TRAY = 1">
+      <RegistryValue Root="HKCU"
+                     Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                     Name="MDDownloadManager"
+                     Type="string"
+                     Value="&quot;[INSTALLFOLDER]md-gui.exe&quot; --minimized"
+                     KeyPath="yes" />
+    </Component>
+
+    <Component Id="OpenOnBootNormal" Directory="INSTALLFOLDER" Guid="D5E6F7A8-9B0C-4D1E-2F3A-4B5C6D7E8F9A"
+               Condition="OPEN_ON_BOOT = 1 AND MINIMIZE_TO_TRAY &lt;&gt; 1">
+      <RegistryValue Root="HKCU"
+                     Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                     Name="MDDownloadManager"
+                     Type="string"
+                     Value="&quot;[INSTALLFOLDER]md-gui.exe&quot;"
+                     KeyPath="yes" />
     </Component>
   </Package>
 </Wix>

@@ -61,9 +61,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
     let cli_url = std::env::args()
-        .nth(1)
-        .filter(|a| a.starts_with("http://") || a.starts_with("https://"));
+        .skip(1)
+        .find(|a| a.starts_with("http://") || a.starts_with("https://"));
 
     // Single-instance check: if an instance is already running on the loopback port,
     // raise its window (and forward any CLI URL) instead of spawning a duplicate tray icon.
@@ -1187,7 +1188,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    ui.show()?;
+    if start_minimized {
+        if tray_handle.lock().unwrap().is_some() {
+            // Keep running hidden in the system tray when launched with --minimized.
+        } else {
+            ui.show()?;
+            ui.window().set_minimized(true);
+        }
+    } else {
+        ui.show()?;
+    }
     slint::run_event_loop_until_quit()?;
     Ok(())
 }

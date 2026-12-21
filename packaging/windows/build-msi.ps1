@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.2.8"
+    [string]$Version = "0.2.9"
 )
 $ErrorActionPreference = "Stop"
 
@@ -13,6 +13,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $RootDir "dist") | Out-Null
 $OutMsi = Join-Path $RootDir "dist\MDDownloadManager-$Version-x64.msi"
 wix build `
     -arch x64 `
+    -ext WixToolset.UI.wixext `
     -d "Version=$Version" `
     -o $OutMsi `
     (Join-Path $RootDir "packaging\windows\md-download-manager.wxs")
