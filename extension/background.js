@@ -309,6 +309,22 @@ async function notifyActiveTabToast(message, isError = false) {
   }
 }
 
+async function notifyActiveTabDuplicatePrompt(existingId, filename) {
+  try {
+    const tabs = await api.tabs.query({ active: true, currentWindow: true });
+    const tabId = tabs?.[0]?.id;
+    if (typeof tabId === "number") {
+      await api.tabs.sendMessage(tabId, {
+        type: "md-dm-duplicate-prompt",
+        existingId,
+        filename
+      });
+    }
+  } catch {
+    // ignore pages without content script (e.g. about:, chrome://)
+  }
+}
+
 // Message bridge for content script (overlay button + media sniffer + click interceptor) and popup.
 api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return;
@@ -349,6 +365,26 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendResponse({ ok: true, streams });
     return;
   }
+  if (msg.type === "md-dm-redownload") {
+    const id = msg.existingId;
+    if (!id) {
+      sendResponse({ ok: false, error: "missing id" });
+      return;
+    }
+    fetch(`${API_BASE}/downloads/${encodeURIComponent(id)}/redownload`, {
+      method: "POST"
+    })
+      .then((resp) => {
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        sendResponse({ ok: true });
+      })
+      .catch((err) => {
+        sendResponse({ ok: false, error: String(err?.message || err) });
+      });
+    return true;
+  }
   if (msg.type !== "md-dm-add") return;
   if (!isHttpUrl(msg.url)) {
     sendResponse({ ok: false, error: "non-http url" });
@@ -369,7 +405,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const label = sanitizeFilename(msg.filename) || extractFilename(null, msg.url) || "download";
         notify("MD Download Manager", `Grabbed "${label}"`);
       }
-      sendResponse({ ok: true, duplicate: isDuplicate });
+      sendResponse({ ok: true, duplicate: isDuplicate, existingId: data?.existing_id || null });
     })
     .catch((err) => {
       desktopOnline = false;
@@ -550,7 +586,12 @@ if (api.webRequest?.onHeadersReceived) {
         const referer = details.originUrl || details.documentUrl || undefined;
         sendToDesktop({ url: details.url, filename, referer })
           .then((data) => {
-            if (data?.duplicate) return;
+            if (data?.duplicate) {
+              if (data.existing_id) {
+                notifyActiveTabDuplicatePrompt(data.existing_id, filename);
+              }
+              return;
+            }
             notify("MD Download Manager", `Grabbed "${filename}"`);
             notifyActiveTabToast(`Grabbed "${filename}"`);
           })
@@ -618,8 +659,12 @@ api.downloads.onCreated.addListener(async (item) => {
       filename,
       referer: item.referrer || undefined
     });
-    if (!data?.duplicate) {
-      const label = filename || "download";
+    const label = filename || "download";
+    if (data?.duplicate) {
+      if (data.existing_id) {
+        await notifyActiveTabDuplicatePrompt(data.existing_id, label);
+      }
+    } else {
       notify("MD Download Manager", `Grabbed "${label}"`);
       await notifyActiveTabToast(`Grabbed "${label}"`);
     }

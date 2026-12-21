@@ -663,6 +663,9 @@ impl DownloadManager {
             }
         }
 
+        let now = Utc::now();
+        record.created_at = now;
+        record.updated_at = now;
         record.downloaded_bytes = 0;
         record.total_bytes = None;
         record.etag = None;
@@ -673,6 +676,7 @@ impl DownloadManager {
         record.status = DownloadStatus::Queued;
         self.db.replace_segments(id, &[])?;
         self.db.update_download(&record)?;
+        self.db.touch_download_created_at(id, now)?;
         self.publish_snapshot(record_to_snapshot(&self.db, record));
         self.start_download(id)?;
         Ok(())

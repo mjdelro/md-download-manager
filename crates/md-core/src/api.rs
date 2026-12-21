@@ -88,6 +88,7 @@ pub fn build_router_with_show(
         .route("/add", post(handle_add))
         .route("/downloads/{id}/pause", post(handle_pause))
         .route("/downloads/{id}/resume", post(handle_resume))
+        .route("/downloads/{id}/redownload", post(handle_redownload))
         .route("/downloads/{id}/verify", post(handle_verify))
         .route("/downloads/{id}", delete(handle_remove))
         .layer(middleware::from_fn(reject_untrusted_origins))
@@ -255,6 +256,25 @@ async fn handle_resume(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     match state.manager.resume_download(&id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: e.to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_redownload(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state
+        .manager
+        .redownload_with_mode(&id, crate::manager::RedownloadMode::Overwrite)
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,

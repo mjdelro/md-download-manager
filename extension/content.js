@@ -10,7 +10,80 @@
   let lastStreamsFetchMs = 0;
   let toastTimer = null;
   let toastEl = null;
+  let promptTimer = null;
+  let promptEl = null;
   const tracked = new Map(); // mediaEl -> { btn }
+
+  function dismissDuplicatePrompt() {
+    if (promptTimer) {
+      clearTimeout(promptTimer);
+      promptTimer = null;
+    }
+    if (promptEl) {
+      promptEl.remove();
+      promptEl = null;
+    }
+  }
+
+  function showDuplicatePrompt(existingId, filename) {
+    if (!existingId) return;
+    dismissDuplicatePrompt();
+    const label = filename || "this file";
+
+    const box = document.createElement("div");
+    box.className = "md-dm-prompt";
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-label", "Redownload duplicate file");
+
+    const msg = document.createElement("div");
+    msg.textContent = `Already downloaded "${label}". Redownload?`;
+
+    const actions = document.createElement("div");
+    actions.className = "md-dm-prompt-actions";
+
+    const noBtn = document.createElement("button");
+    noBtn.type = "button";
+    noBtn.className = "md-dm-prompt-btn no";
+    noBtn.textContent = "No";
+    noBtn.addEventListener("click", () => {
+      // Date Added was already bumped on the desktop app when the duplicate arrived.
+      dismissDuplicatePrompt();
+    });
+
+    const yesBtn = document.createElement("button");
+    yesBtn.type = "button";
+    yesBtn.className = "md-dm-prompt-btn yes";
+    yesBtn.textContent = "Yes";
+    yesBtn.addEventListener("click", async () => {
+      yesBtn.disabled = true;
+      noBtn.disabled = true;
+      dismissDuplicatePrompt();
+      try {
+        const resp = await api.runtime.sendMessage({
+          type: "md-dm-redownload",
+          existingId
+        });
+        if (resp?.ok) {
+          showToast(`Redownloading "${label}"`);
+        } else {
+          showToast("Could not redownload file", true);
+        }
+      } catch {
+        showToast("Could not reach MD Download Manager", true);
+      }
+    });
+
+    actions.appendChild(noBtn);
+    actions.appendChild(yesBtn);
+    box.appendChild(msg);
+    box.appendChild(actions);
+    document.documentElement.appendChild(box);
+    promptEl = box;
+
+    promptTimer = setTimeout(() => {
+      dismissDuplicatePrompt();
+    }, 12000);
+  }
 
   const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -269,7 +342,11 @@
         if (resp && resp.ok) {
           setButtonIcon(btn, "sent");
           btn.classList.add("sent");
-          if (!resp.duplicate) {
+          if (resp.duplicate) {
+            if (resp.existingId) {
+              showDuplicatePrompt(resp.existingId, inferFilename(candidate.url) || candidate.qualityLabel || "video");
+            }
+          } else {
             const label = candidate.qualityLabel ? ` (${candidate.qualityLabel})` : "";
             showToast(`Grabbed${label} with MD Download Manager`);
           }
@@ -426,7 +503,11 @@
             pageCookie: document.cookie || ""
           });
           if (resp && resp.ok) {
-            if (!resp.duplicate) {
+            if (resp.duplicate) {
+              if (resp.existingId) {
+                showDuplicatePrompt(resp.existingId, filename);
+              }
+            } else {
               showToast(`Grabbed "${filename}"`);
             }
           } else {
@@ -461,6 +542,8 @@
     api.runtime.onMessage.addListener((msg) => {
       if (msg?.type === "md-dm-toast" && msg.message) {
         showToast(msg.message, Boolean(msg.isError));
+      } else if (msg?.type === "md-dm-duplicate-prompt" && msg.existingId) {
+        showDuplicatePrompt(msg.existingId, msg.filename);
       }
     });
 
