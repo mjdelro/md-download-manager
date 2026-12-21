@@ -88,10 +88,16 @@ jobs:
     needs: [linux-appimage, macos-dmg, windows-msi]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
+      - name: Include latest signed Firefox XPI
+        run: |
+          if ls packaging/extension/*-signed.xpi >/dev/null 2>&1; then
+            cp packaging/extension/*-signed.xpi artifacts/
+          fi
       - name: Generate SHA256SUMS.txt
         run: |
           cd artifacts
