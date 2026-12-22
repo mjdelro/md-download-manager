@@ -416,7 +416,8 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 api.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
-  if (changeInfo?.status === "loading" && changeInfo.url) {
+  // Same-URL reloads omit changeInfo.url, so clear on any new page load.
+  if (changeInfo?.status === "loading") {
     sniffedByTab.delete(tabId);
     networkStreamsByTab.delete(tabId);
   }

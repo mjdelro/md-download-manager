@@ -101,6 +101,9 @@ pub struct DownloadManager {
     config: EngineConfig,
     limiter: SpeedLimiter,
     active_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    // Redownloads requested while a task was still running; applied once it exits.
+    // Lock order: `active_cancels` before `pending_redownloads`.
+    pending_redownloads: Arc<Mutex<HashMap<String, RedownloadMode>>>,
     snapshots_tx: watch::Sender<Vec<DownloadSnapshot>>,
     snapshots_map: Arc<Mutex<HashMap<String, DownloadSnapshot>>>,
     queues_cache: Arc<Mutex<Vec<QueueRecord>>>,
@@ -134,6 +137,7 @@ impl DownloadManager {
             config,
             limiter: SpeedLimiter::new(0),
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
+            pending_redownloads: Arc::new(Mutex::new(HashMap::new())),
             snapshots_tx,
             snapshots_map: Arc::new(Mutex::new(map)),
             queues_cache: Arc::new(Mutex::new(initial_queues)),
@@ -362,11 +366,6 @@ impl DownloadManager {
                     })
                     .await;
 
-                {
-                    let mut active = manager.active_cancels.lock().expect("active mutex poisoned");
-                    active.remove(&dl_id);
-                }
-
                 match hls_res {
                     Ok(updated) => {
                         let _ = manager.db.update_download(&updated);
@@ -380,6 +379,7 @@ impl DownloadManager {
                         manager.publish_snapshot(record_to_snapshot(&manager.db, updated));
                     }
                 }
+                manager.finish_task(&dl_id);
                 let _ = manager.tick_scheduler();
                 return;
             }
@@ -407,11 +407,6 @@ impl DownloadManager {
                 },
             )
             .await;
-
-            {
-                let mut active = manager.active_cancels.lock().expect("active mutex poisoned");
-                active.remove(&dl_id);
-            }
 
             match result {
                 Ok(out) => {
@@ -443,11 +438,29 @@ impl DownloadManager {
                 }
             }
 
+            manager.finish_task(&dl_id);
             // Wake scheduler immediately to start next queued item.
             let _ = manager.tick_scheduler();
         });
 
         Ok(())
+    }
+
+    /// Unregister a task after its final state is persisted, then apply any deferred redownload.
+    fn finish_task(&self, id: &str) {
+        let pending = {
+            let mut active = self.active_cancels.lock().expect("active mutex poisoned");
+            active.remove(id);
+            self.pending_redownloads
+                .lock()
+                .expect("pending mutex poisoned")
+                .remove(id)
+        };
+        if let Some(mode) = pending
+            && let Err(err) = self.redownload_with_mode(id, mode)
+        {
+            warn!("deferred redownload {id} failed: {err}");
+        }
     }
 
     pub fn pause_download(&self, id: &str) -> Result<()> {
@@ -645,7 +658,19 @@ impl DownloadManager {
     }
 
     pub fn redownload_with_mode(&self, id: &str, mode: RedownloadMode) -> Result<()> {
-        let _ = self.pause_download(id);
+        // A running task would overwrite this reset with its final state, so defer until it exits.
+        {
+            let active = self.active_cancels.lock().expect("active mutex poisoned");
+            if let Some(tx) = active.get(id) {
+                self.pending_redownloads
+                    .lock()
+                    .expect("pending mutex poisoned")
+                    .insert(id.to_string(), mode);
+                let _ = tx.send(true);
+                return Ok(());
+            }
+        }
+
         let mut record = self
             .db
             .get_download(id)?
@@ -653,9 +678,10 @@ impl DownloadManager {
 
         match mode {
             RedownloadMode::Overwrite => {
-                let path = record.output_path();
-                if path.exists() {
-                    let _ = std::fs::remove_file(&path);
+                for path in [record.output_path(), record.part_path()] {
+                    if path.exists() {
+                        let _ = std::fs::remove_file(&path);
+                    }
                 }
             }
             RedownloadMode::Rename => {

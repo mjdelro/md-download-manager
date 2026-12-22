@@ -32,7 +32,8 @@
 
     const box = document.createElement("div");
     box.className = "md-dm-prompt";
-    box.setAttribute("role", "dialog");
+    box.setAttribute("role", "region");
+    box.setAttribute("aria-live", "polite");
     box.setAttribute("aria-label", "Redownload duplicate file");
 
     const msg = document.createElement("div");

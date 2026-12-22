@@ -33,7 +33,6 @@ impl EtaTracker {
         id: &str,
         downloaded_bytes: u64,
         total_bytes: Option<u64>,
-        fallback_bps: u64,
         now: Instant,
     ) -> Option<u64> {
         let total = total_bytes?;
@@ -78,15 +77,11 @@ impl EtaTracker {
         }
 
         let delta_bytes = downloaded_bytes.saturating_sub(first_bytes);
-        let window_bps = if delta_bytes > 0 {
-            delta_bytes as f64 / elapsed.as_secs_f64()
-        } else {
-            fallback_bps as f64
-        };
-
-        if window_bps <= 0.0 {
+        // No bytes across the whole window means a stall; engine speed is stale then.
+        if delta_bytes == 0 {
             return None;
         }
+        let window_bps = delta_bytes as f64 / elapsed.as_secs_f64();
 
         if state.smoothed_bps == 0.0 {
             state.smoothed_bps = window_bps;
@@ -186,43 +181,31 @@ mod tests {
         let mut tracker = EtaTracker::new();
         let t0 = Instant::now();
         let total = 100 * 1024 * 1024; // 100 MiB
+        let ms = |n: u64| t0 + Duration::from_millis(n);
 
-        assert_eq!(tracker.update("a", 0, Some(total), 0, t0), None);
-        assert_eq!(
-            tracker.update("a", 512 * 1024, Some(total), 1_000_000, t0 + Duration::from_millis(400)),
-            None
-        );
+        assert_eq!(tracker.update("a", 0, Some(total), t0), None);
+        assert_eq!(tracker.update("a", 512 * 1024, Some(total), ms(400)), None);
 
         for i in 1..=6 {
-            let t = t0 + Duration::from_millis(i * 500);
-            let bytes = i * 5 * 1024 * 1024;
-            tracker.update("a", bytes, Some(total), 10 * 1024 * 1024, t);
+            tracker.update("a", i * 5 * 1024 * 1024, Some(total), ms(i * 500));
         }
         let steady = tracker
-            .update(
-                "a",
-                30 * 1024 * 1024,
-                Some(total),
-                10 * 1024 * 1024,
-                t0 + Duration::from_millis(3500),
-            )
+            .update("a", 30 * 1024 * 1024, Some(total), ms(3500))
             .expect("eta ready");
         assert!((6..=10).contains(&steady), "unexpected steady eta: {steady}");
 
         let after_stall = tracker
-            .update(
-                "a",
-                30 * 1024 * 1024,
-                Some(total),
-                0,
-                t0 + Duration::from_millis(4000),
-            )
+            .update("a", 30 * 1024 * 1024, Some(total), ms(4000))
             .expect("eta stays stable during brief stall");
         assert!((6..=14).contains(&after_stall), "unexpected stall eta: {after_stall}");
 
-        assert_eq!(
-            tracker.update("a", 0, Some(total), 0, t0 + Duration::from_millis(4500)),
-            None
-        );
+        // A stall longer than the window must not keep showing a stale ETA.
+        let mut long_stall = Some(0);
+        for n in (4500..=17_000).step_by(500) {
+            long_stall = tracker.update("a", 30 * 1024 * 1024, Some(total), ms(n));
+        }
+        assert_eq!(long_stall, None);
+
+        assert_eq!(tracker.update("a", 0, Some(total), ms(17_500)), None);
     }
 }

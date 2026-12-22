@@ -404,22 +404,28 @@ pub async fn download_extension_from_repo(dest_dir: &Path) -> Result<String> {
             CoreError::InvalidConfig("Downloaded extension manifest.json is invalid.".to_string())
         })?;
 
-    let tmp_dir = dest_dir.with_file_name("extension.update-tmp");
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-    tokio::fs::create_dir_all(tmp_dir.join("icons")).await?;
-    for (rel, bytes) in &fetched {
-        let target = tmp_dir.join(rel);
+    // Bytes are already validated in memory; a unique temp name + rename per file keeps
+    // concurrent syncs from sharing scratch files or leaving truncated files behind.
+    // manifest.json goes last so a partial failure never marks the update as installed.
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let (manifest, rest): (Vec<_>, Vec<_>) =
+        fetched.iter().partition(|(rel, _)| *rel == "manifest.json");
+    for (rel, bytes) in rest.into_iter().chain(manifest) {
+        let target = dest_dir.join(rel);
         if let Some(parent) = target.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        tokio::fs::write(&target, bytes).await?;
+        let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        let tmp = target.with_file_name(format!("{file_name}.{nonce}.tmp"));
+        let written = match tokio::fs::write(&tmp, bytes).await {
+            Ok(()) => tokio::fs::rename(&tmp, &target).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = written {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err.into());
+        }
     }
-
-    tokio::fs::create_dir_all(dest_dir.join("icons")).await?;
-    for rel in EXTENSION_FILES {
-        tokio::fs::copy(tmp_dir.join(rel), dest_dir.join(rel)).await?;
-    }
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 
     Ok(version)
 }

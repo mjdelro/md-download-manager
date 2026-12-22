@@ -1359,7 +1359,7 @@ fn refresh_ui(
         .map(|s| {
             if s.status == DownloadStatus::Downloading {
                 m.eta_tracker
-                    .update(&s.id, s.downloaded_bytes, s.total_bytes, s.speed_bps, now)
+                    .update(&s.id, s.downloaded_bytes, s.total_bytes, now)
             } else {
                 None
             }

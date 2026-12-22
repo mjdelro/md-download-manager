@@ -342,6 +342,81 @@ async fn pause_and_resume_preserves_progress_and_completes() {
 }
 
 #[tokio::test]
+async fn redownload_while_active_restarts_and_completes() {
+    let payload = Arc::new(make_payload(2 * 1024 * 1024));
+    let (url, _max_seen) = spawn_test_server(Arc::clone(&payload), true, 40, None).await;
+
+    let tmp = tempdir().unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let config = EngineConfig {
+        default_max_connections: 4,
+        min_file_size_to_split: 256 * 1024,
+        min_split_size: 128 * 1024,
+        two_conn_threshold: 1024 * 1024,
+        ramp_eval_interval: Duration::from_millis(100),
+        marginal_gain_threshold: 0.05,
+        snapshot_interval: Duration::from_millis(40),
+        ..Default::default()
+    };
+    let mgr = DownloadManager::new(db, config).unwrap();
+    let rec = mgr
+        .add_download(AddDownloadRequest {
+            url,
+            save_dir: tmp.path().to_path_buf(),
+            filename: Some("redl.bin".to_string()),
+            queue_id: None,
+            max_connections: Some(2),
+            expected_sha256: None,
+            referer: None,
+            cookie: None,
+            user_agent: None,
+            mirror_urls: Vec::new(),
+            allow_duplicate: true,
+            start_immediately: true,
+        })
+        .unwrap();
+
+    let mut rx = mgr.subscribe();
+    let progress_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(s) = rx.borrow().iter().find(|d| d.id == rec.id)
+            && s.downloaded_bytes >= 128 * 1024
+            && s.status == DownloadStatus::Downloading
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < progress_deadline, "never made progress");
+        let _ = tokio::time::timeout(Duration::from_millis(250), rx.changed()).await;
+    }
+
+    // The running task must not clobber the reset or leave the download paused.
+    mgr.redownload_with_mode(&rec.id, md_core::RedownloadMode::Overwrite)
+        .unwrap();
+
+    let done_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(s) = rx.borrow().iter().find(|d| d.id == rec.id) {
+            if s.status == DownloadStatus::Completed {
+                break;
+            }
+            if s.status == DownloadStatus::Failed {
+                panic!("redownload failed: {:?}", s.error_message);
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < done_deadline,
+            "redownload never completed (stuck as {:?})",
+            rx.borrow().iter().find(|d| d.id == rec.id).map(|s| s.status)
+        );
+        let _ = tokio::time::timeout(Duration::from_millis(250), rx.changed()).await;
+    }
+
+    let bytes = std::fs::read(tmp.path().join("redl.bin")).unwrap();
+    assert_eq!(bytes, *payload);
+    assert!(!tmp.path().join("redl.bin.mdpart").exists());
+}
+
+#[tokio::test]
 async fn rate_limit_429_backs_off_and_records_host_cap() {
     let payload = Arc::new(make_payload(2 * 1024 * 1024));
     // Allow only 1 concurrent connection; any 2nd simultaneous connection gets 429.
