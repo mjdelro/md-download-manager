@@ -28,19 +28,10 @@ jobs:
           if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="0.2.0-beta"; fi
           chmod +x packaging/linux/build-appimage.sh packaging/linux/AppRun
           VERSION="$VERSION" ./packaging/linux/build-appimage.sh
-      - name: Package Browser Extension XPI
-        env:
-          VERSION: ${{ github.ref_name }}
-        run: |
-          VERSION="${VERSION#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="0.2.0-beta"; fi
-          (cd extension && zip -r "../dist/md-download-manager-${VERSION}.xpi" manifest.json background.js content.js content.css popup.html popup.css popup.js icons/)
       - uses: actions/upload-artifact@v4
         with:
           name: linux-appimage
-          path: |
-            dist/*.AppImage
-            dist/*.xpi
+          path: dist/*.AppImage
 
   macos-dmg:
     runs-on: macos-latest
