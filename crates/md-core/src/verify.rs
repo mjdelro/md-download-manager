@@ -12,6 +12,7 @@ use crate::models::{SegmentRecord, SegmentState};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChecksumKind {
     Sha256,
+    Blake3,
     Sha1,
     Md5,
     Crc32,
@@ -42,7 +43,7 @@ pub fn normalize_sha256(raw: &str) -> String {
     without_prefix.trim().to_ascii_lowercase()
 }
 
-/// Parse an expected checksum string with optional algorithm prefix (`sha256:`, `sha1:`, `md5:`, `crc32:`).
+/// Parse an expected checksum string with optional algorithm prefix (`sha256:`, `blake3:`, `sha1:`, `md5:`, `crc32:`).
 /// Infers algorithm from hex length when no prefix is given (64=SHA-256, 40=SHA-1, 32=MD5, 8=CRC32).
 pub fn parse_checksum(raw: &str) -> Option<(ChecksumKind, String)> {
     let trimmed = raw.trim();
@@ -52,6 +53,9 @@ pub fn parse_checksum(raw: &str) -> Option<(ChecksumKind, String)> {
     let lower = trimmed.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("sha256:") {
         return Some((ChecksumKind::Sha256, rest.trim().to_string()));
+    }
+    if let Some(rest) = lower.strip_prefix("blake3:").or_else(|| lower.strip_prefix("b3:")) {
+        return Some((ChecksumKind::Blake3, rest.trim().to_string()));
     }
     if let Some(rest) = lower.strip_prefix("sha1:") {
         return Some((ChecksumKind::Sha1, rest.trim().to_string()));
@@ -157,12 +161,13 @@ pub fn compute_file_sha256(path: &Path) -> Result<(u64, String)> {
     Ok((size, to_hex(&hasher.finalize())))
 }
 
-/// Stream a file once and compute SHA-256 plus optionally SHA-1, MD5, or CRC32.
+/// Stream a file once and compute SHA-256 plus optionally BLAKE3, SHA-1, MD5, or CRC32.
 pub fn compute_file_hashes(path: &Path, extra: Option<ChecksumKind>) -> Result<(u64, String, Option<String>)> {
     let file = File::open(path)?;
     let size = file.metadata()?.len();
     let mut reader = BufReader::with_capacity(1024 * 1024, file);
     let mut sha256 = Sha256::new();
+    let mut blake3_h = (extra == Some(ChecksumKind::Blake3)).then(blake3::Hasher::new);
     let mut sha1 = (extra == Some(ChecksumKind::Sha1)).then(Sha1::new);
     let mut md5 = (extra == Some(ChecksumKind::Md5)).then(Md5::new);
     let mut crc: u32 = 0xFFFF_FFFF;
@@ -176,6 +181,9 @@ pub fn compute_file_hashes(path: &Path, extra: Option<ChecksumKind>) -> Result<(
         }
         let slice = &buf[..n];
         sha256.update(slice);
+        if let Some(ref mut h) = blake3_h {
+            h.update(slice);
+        }
         if let Some(ref mut h) = sha1 {
             h.update(slice);
         }
@@ -190,6 +198,7 @@ pub fn compute_file_hashes(path: &Path, extra: Option<ChecksumKind>) -> Result<(
     let sha256_hex = to_hex(&sha256.finalize());
     let extra_hex = match extra {
         Some(ChecksumKind::Sha256) => Some(sha256_hex.clone()),
+        Some(ChecksumKind::Blake3) => blake3_h.map(|h| h.finalize().to_hex().to_string()),
         Some(ChecksumKind::Sha1) => sha1.map(|h| to_hex(&h.finalize())),
         Some(ChecksumKind::Md5) => md5.map(|h| to_hex(&h.finalize())),
         Some(ChecksumKind::Crc32) => Some(format!("{:08x}", !crc)),

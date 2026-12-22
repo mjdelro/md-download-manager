@@ -73,3 +73,67 @@ pub fn check_disk_space(dir: &Path, required_bytes: u64) -> std::result::Result<
     }
     Ok(())
 }
+
+/// Pre-reserve contiguous disk blocks for `total_bytes` on `file` to reduce fragmentation
+/// and catch out-of-space conditions upfront. Falls back to `set_len` when unsupported.
+pub fn preallocate_file(file: &std::fs::File, total_bytes: u64) -> std::io::Result<()> {
+    if total_bytes == 0 {
+        return Ok(());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, total_bytes as libc::off_t) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        let raw = err.raw_os_error();
+        // Fall back gracefully on filesystems that don't support fallocate (e.g. FAT32, some FUSE).
+        if raw == Some(libc::EOPNOTSUPP) || raw == Some(libc::ENOSYS) {
+            return file.set_len(total_bytes);
+        }
+        // For ENOSPC or real I/O errors, fail fast.
+        Err(err)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawHandle;
+
+        #[repr(C)]
+        struct FileAllocationInfo {
+            allocation_size: i64,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetFileInformationByHandle(
+                h_file: *mut std::ffi::c_void,
+                file_information_class: u32,
+                lp_file_information: *const std::ffi::c_void,
+                dw_buffer_size: u32,
+            ) -> i32;
+        }
+
+        const FILE_ALLOCATION_INFO_CLASS: u32 = 5;
+        let info = FileAllocationInfo {
+            allocation_size: total_bytes.min(i64::MAX as u64) as i64,
+        };
+        let _ = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FILE_ALLOCATION_INFO_CLASS,
+                (&raw const info).cast(),
+                std::mem::size_of::<FileAllocationInfo>() as u32,
+            )
+        };
+        file.set_len(total_bytes)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        file.set_len(total_bytes)
+    }
+}

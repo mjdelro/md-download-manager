@@ -1,10 +1,12 @@
 pub mod api;
 pub mod batch;
 pub mod category;
+pub mod dash;
 pub mod db;
 pub mod disk;
 pub mod engine;
 pub mod error;
+pub mod extractor;
 pub mod hls;
 pub mod manager;
 pub mod models;
@@ -18,9 +20,11 @@ pub use api::{
 };
 pub use batch::expand_batch_urls;
 pub use category::Category;
-
+pub use dash::{is_dash_url, parse_mpd, run_dash_download, DashTrack, ParsedMpd};
 pub use db::{Database, DEFAULT_QUEUE_ID};
+pub use disk::{available_disk_bytes, check_disk_space, preallocate_file};
 pub use error::{CoreError, Result};
+pub use extractor::{ExtractedLink, ExtractorRegistry, ExtractorRule, SiteExtractor};
 pub use manager::{normalize_url_for_dedup, AddDownloadRequest, DownloadManager, RedownloadMode};
 pub use models::{
     DownloadRecord, DownloadSnapshot, DownloadStatus, EngineConfig, HostLimit, HostRule,

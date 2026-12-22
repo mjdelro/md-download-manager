@@ -14,6 +14,7 @@ use crate::category::Category;
 use crate::db::{Database, DEFAULT_QUEUE_ID};
 use crate::engine::{infer_filename, run_download};
 use crate::error::{CoreError, Result};
+use crate::dash::{is_dash_url, run_dash_download};
 use crate::hls::{is_hls_url, run_hls_download};
 use crate::models::{
     DownloadRecord, DownloadSnapshot, DownloadStatus, EngineConfig, HostRule, QueueRecord,
@@ -362,21 +363,46 @@ impl DownloadManager {
             if is_hls_url(&record.url) {
                 let hls_res =
                     run_hls_download(client, record, limiter, cancel_rx, move |snap| {
-                        mgr_for_snap.publish_snapshot(snap);
+                        mgr_for_snap.publish_existing_snapshot(snap);
                     })
                     .await;
 
                 match hls_res {
                     Ok(updated) => {
                         let _ = manager.db.update_download(&updated);
-                        manager.publish_snapshot(record_to_snapshot(&manager.db, updated));
+                        manager.publish_existing_snapshot(record_to_snapshot(&manager.db, updated));
                     }
                     Err((err, updated)) => {
                         if !matches!(err, CoreError::Paused) {
                             warn!("HLS download {dl_id} ended with error: {err}");
                         }
                         let _ = manager.db.update_download(&updated);
-                        manager.publish_snapshot(record_to_snapshot(&manager.db, updated));
+                        manager.publish_existing_snapshot(record_to_snapshot(&manager.db, updated));
+                    }
+                }
+                manager.finish_task(&dl_id);
+                let _ = manager.tick_scheduler();
+                return;
+            }
+
+            if is_dash_url(&record.url) {
+                let dash_res =
+                    run_dash_download(client, record, limiter, cancel_rx, move |snap| {
+                        mgr_for_snap.publish_existing_snapshot(snap);
+                    })
+                    .await;
+
+                match dash_res {
+                    Ok(updated) => {
+                        let _ = manager.db.update_download(&updated);
+                        manager.publish_existing_snapshot(record_to_snapshot(&manager.db, updated));
+                    }
+                    Err((err, updated)) => {
+                        if !matches!(err, CoreError::Paused) {
+                            warn!("DASH download {dl_id} ended with error: {err}");
+                        }
+                        let _ = manager.db.update_download(&updated);
+                        manager.publish_existing_snapshot(record_to_snapshot(&manager.db, updated));
                     }
                 }
                 manager.finish_task(&dl_id);
@@ -395,7 +421,7 @@ impl DownloadManager {
                 limiter,
                 cancel_rx,
                 move |snap| {
-                    mgr_for_snap.publish_snapshot(snap);
+                    mgr_for_snap.publish_existing_snapshot(snap);
                 },
                 move |dl_bytes, segs| {
                     let db = mgr_for_ckpt.db.clone();
@@ -419,7 +445,7 @@ impl DownloadManager {
                     }
                     let _ = manager.db.update_download(&out.record);
                     let _ = manager.db.replace_segments(&out.record.id, &out.segments);
-                    manager.publish_snapshot(record_to_snapshot(&manager.db, out.record));
+                    manager.publish_existing_snapshot(record_to_snapshot(&manager.db, out.record));
                 }
                 Err((err, updated, segments)) => {
                     if matches!(err, CoreError::RateLimited { .. }) {
@@ -434,7 +460,7 @@ impl DownloadManager {
                     }
                     let _ = manager.db.update_download(&updated);
                     let _ = manager.db.replace_segments(&updated.id, &segments);
-                    manager.publish_snapshot(record_to_snapshot(&manager.db, updated));
+                    manager.publish_existing_snapshot(record_to_snapshot(&manager.db, updated));
                 }
             }
 
@@ -582,7 +608,16 @@ impl DownloadManager {
     }
 
     pub fn remove_download(&self, id: &str, delete_file: bool) -> Result<()> {
-        let _ = self.pause_download(id);
+        {
+            let active = self.active_cancels.lock().expect("active mutex poisoned");
+            self.pending_redownloads
+                .lock()
+                .expect("pending mutex poisoned")
+                .remove(id);
+            if let Some(tx) = active.get(id) {
+                let _ = tx.send(true);
+            }
+        }
         let record = self.db.get_download(id)?;
         self.db.delete_download(id)?;
         if delete_file
@@ -801,6 +836,19 @@ impl DownloadManager {
     fn publish_snapshot(&self, snap: DownloadSnapshot) {
         let list = {
             let mut map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
+            map.insert(snap.id.clone(), snap);
+            map.values().cloned().collect::<Vec<_>>()
+        };
+        let _ = self.snapshots_tx.send(list);
+    }
+
+    /// Update an existing snapshot without resurrecting a download deleted while a task was exiting.
+    fn publish_existing_snapshot(&self, snap: DownloadSnapshot) {
+        let list = {
+            let mut map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
+            if !map.contains_key(&snap.id) {
+                return;
+            }
             map.insert(snap.id.clone(), snap);
             map.values().cloned().collect::<Vec<_>>()
         };

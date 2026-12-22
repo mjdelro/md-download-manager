@@ -777,6 +777,18 @@ fn multi_format_checksum_verification() {
         .unwrap();
     assert_eq!(r_crc.checksum_ok, Some(true));
 
+    let b3_expected = format!("blake3:{}", blake3::hash(b"hello").to_hex());
+    let r_b3 = md_core::verify_downloaded_file(&path, Some(5), Some(&b3_expected), &segs).unwrap();
+    assert_eq!(r_b3.checksum_ok, Some(true));
+    let r_b3_bad = md_core::verify_downloaded_file(
+        &path,
+        Some(5),
+        Some("blake3:0000000000000000000000000000000000000000000000000000000000000000"),
+        &segs,
+    )
+    .unwrap();
+    assert_eq!(r_b3_bad.checksum_ok, Some(false));
+
     let r_bad = md_core::verify_downloaded_file(&path, Some(5), Some("crc32:deadbeef"), &segs)
         .unwrap();
     assert_eq!(r_bad.checksum_ok, Some(false));

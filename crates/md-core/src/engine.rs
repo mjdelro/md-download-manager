@@ -768,7 +768,7 @@ where
     };
 
     if let Some(total) = record.total_bytes
-        && let Err(err) = file.set_len(total) {
+        && let Err(err) = crate::disk::preallocate_file(&file, total) {
             record.status = DownloadStatus::Failed;
             record.error_message = Some(err.to_string());
             return Err((CoreError::Io(err), record, existing_segments));
