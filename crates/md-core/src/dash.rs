@@ -263,6 +263,7 @@ fn mux_with_ffmpeg(video: &Path, audio: &Path, out: &Path) -> bool {
 }
 
 async fn fetch_text(client: &Client, url: &str, headers: &RequestHeaders) -> Result<String> {
+    const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
     let resp = apply_request_headers(client.get(url), headers).send().await?;
     if !resp.status().is_success() {
         return Err(CoreError::HttpStatus {
@@ -270,7 +271,26 @@ async fn fetch_text(client: &Client, url: &str, headers: &RequestHeaders) -> Res
             message: format!("Failed to fetch DASH manifest ({url})"),
         });
     }
-    Ok(resp.text().await?)
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_MANIFEST_BYTES as u64)
+    {
+        return Err(CoreError::InvalidConfig(format!(
+            "DASH manifest exceeded {MAX_MANIFEST_BYTES} byte limit ({url})"
+        )));
+    }
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk?;
+        if buf.len().saturating_add(bytes.len()) > MAX_MANIFEST_BYTES {
+            return Err(CoreError::InvalidConfig(format!(
+                "DASH manifest exceeded {MAX_MANIFEST_BYTES} byte limit ({url})"
+            )));
+        }
+        buf.extend_from_slice(&bytes);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 async fn fetch_bytes_with_retry(

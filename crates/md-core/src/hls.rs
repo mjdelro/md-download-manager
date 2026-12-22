@@ -239,7 +239,27 @@ async fn resolve_media_playlist(
         });
     }
     let base = Url::parse(resp.url().as_str())?;
-    let body = resp.text().await?;
+    const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_MANIFEST_BYTES as u64)
+    {
+        return Err(CoreError::InvalidConfig(format!(
+            "HLS playlist exceeded {MAX_MANIFEST_BYTES} byte limit ({url_str})"
+        )));
+    }
+    let mut body_bytes = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk?;
+        if body_bytes.len().saturating_add(bytes.len()) > MAX_MANIFEST_BYTES {
+            return Err(CoreError::InvalidConfig(format!(
+                "HLS playlist exceeded {MAX_MANIFEST_BYTES} byte limit ({url_str})"
+            )));
+        }
+        body_bytes.extend_from_slice(&bytes);
+    }
+    let body = String::from_utf8_lossy(&body_bytes).into_owned();
 
     // Check for encrypted DRM stream.
     if body.contains("#EXT-X-KEY") && !body.contains("METHOD=NONE") {

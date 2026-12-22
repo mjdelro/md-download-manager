@@ -910,6 +910,7 @@ where
 
     let mut last_snap_bytes = prev_eval_bytes;
     let mut last_snap_time = Instant::now();
+    let mut last_byte_progress = Instant::now();
     let mut smoothed_total_bps: f64 = 0.0;
 
     loop {
@@ -1068,12 +1069,21 @@ where
                 let now = Instant::now();
                 let dt = now.duration_since(last_snap_time).as_secs_f64().max(0.001);
                 let cur_bytes = shared.bytes_written_total.load(Ordering::Relaxed);
-                let instant_bps = (cur_bytes.saturating_sub(last_snap_bytes) as f64) / dt;
-                smoothed_total_bps = if smoothed_total_bps == 0.0 {
-                    instant_bps
-                } else {
-                    smoothed_total_bps * 0.6 + instant_bps * 0.4
-                };
+                if cur_bytes > last_snap_bytes {
+                    last_byte_progress = now;
+                    let instant_bps = (cur_bytes - last_snap_bytes) as f64 / dt;
+                    smoothed_total_bps = if smoothed_total_bps == 0.0 {
+                        instant_bps
+                    } else {
+                        smoothed_total_bps * 0.6 + instant_bps * 0.4
+                    };
+                } else if now.duration_since(last_byte_progress) >= Duration::from_secs(2) {
+                    // Clear stale readings during a stall so the UI matches the "--" ETA.
+                    smoothed_total_bps = 0.0;
+                    for seg in shared.segments.lock().expect("segments mutex").iter() {
+                        seg.ewma_bps.store(0, Ordering::Relaxed);
+                    }
+                }
                 last_snap_bytes = cur_bytes;
                 last_snap_time = now;
 

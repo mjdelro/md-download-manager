@@ -137,11 +137,9 @@ async fn state_machine_random_ops_maintain_invariants() {
 
     let snaps = mgr.list_snapshots();
     let db_rows = mgr.database().list_downloads().unwrap();
-    assert_eq!(
-        snaps.len(),
-        db_rows.len(),
-        "snapshot count must match persisted DB row count"
-    );
+    let snap_ids: std::collections::HashSet<&str> = snaps.iter().map(|s| s.id.as_str()).collect();
+    let db_ids: std::collections::HashSet<&str> = db_rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(snap_ids, db_ids, "snapshot IDs must match persisted DB IDs exactly");
 
     for s in &snaps {
         if s.status == DownloadStatus::Completed
@@ -150,4 +148,7 @@ async fn state_machine_random_ops_maintain_invariants() {
             assert_eq!(s.downloaded_bytes, total, "completed download bytes mismatch");
         }
     }
+
+    mgr.shutdown(Duration::from_secs(3));
+    assert_eq!(mgr.active_count(), 0, "all tasks must exit cleanly on shutdown");
 }

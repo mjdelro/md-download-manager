@@ -264,6 +264,26 @@ fn parse_xpi_version(name: &str) -> Option<String> {
     Some(stem.to_string())
 }
 
+/// Remove leftover `*.tmp` files from interrupted extension updates in `ext_dir` and `ext_dir/icons`.
+pub fn cleanup_stale_extension_tmp(ext_dir: &Path) -> usize {
+    let mut removed = 0;
+    for dir in [ext_dir.to_path_buf(), ext_dir.join("icons")] {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path.extension().and_then(|e| e.to_str()) == Some("tmp")
+                && std::fs::remove_file(&path).is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 /// Read the installed extension version from `<ext_dir>/manifest.json`.
 pub fn read_local_extension_version(ext_dir: &Path) -> Option<String> {
     let manifest_path = ext_dir.join("manifest.json");

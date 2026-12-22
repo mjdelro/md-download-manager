@@ -489,6 +489,32 @@ impl DownloadManager {
         }
     }
 
+    pub fn active_count(&self) -> usize {
+        self.active_cancels
+            .lock()
+            .expect("active mutex poisoned")
+            .len()
+    }
+
+    /// Cancel all active downloads and wait briefly for tasks to flush and checkpoint.
+    /// Call from the UI/main thread during exit, not from inside a Tokio worker thread.
+    pub fn shutdown(&self, timeout: Duration) {
+        {
+            let active = self.active_cancels.lock().expect("active mutex poisoned");
+            self.pending_redownloads
+                .lock()
+                .expect("pending mutex poisoned")
+                .clear();
+            for tx in active.values() {
+                let _ = tx.send(true);
+            }
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        while self.active_count() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     pub fn pause_download(&self, id: &str) -> Result<()> {
         let sender = {
             let active = self.active_cancels.lock().expect("active mutex poisoned");

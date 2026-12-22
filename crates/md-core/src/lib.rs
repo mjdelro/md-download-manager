@@ -34,8 +34,8 @@ pub use models::{
 pub use speed::{EtaTracker, SpeedLimiter};
 pub use updater::{
     check_extension_update, check_for_update, check_for_update_with_extensions,
-    download_extension_from_repo, download_latest_signed_xpi, download_update,
-    find_newest_local_xpi_in, is_newer_version, read_local_extension_version,
+    cleanup_stale_extension_tmp, download_extension_from_repo, download_latest_signed_xpi,
+    download_update, find_newest_local_xpi_in, is_newer_version, read_local_extension_version,
     sync_installed_extensions, ExtensionUpdateInfo, UpdateAsset, UpdateInfo, CURRENT_VERSION,
 };
 pub use verify::{

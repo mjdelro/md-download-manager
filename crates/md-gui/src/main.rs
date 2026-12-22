@@ -84,6 +84,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("md-download-manager");
+    install_panic_hook(data_dir.clone());
+    let _ = md_core::cleanup_stale_extension_tmp(&data_dir.join("extension"));
     let db_path = data_dir.join("md.sqlite3");
     let default_save_dir = dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
 
@@ -1233,7 +1235,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.show()?;
     }
     slint::run_event_loop_until_quit()?;
+    mgr.shutdown(Duration::from_millis(1500));
     Ok(())
+}
+
+fn install_panic_hook(data_dir: PathBuf) {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = std::fs::create_dir_all(&data_dir);
+        let log_path = data_dir.join("crash.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                file,
+                "[{} v{CURRENT_VERSION}] {info}",
+                chrono::Utc::now().to_rfc3339()
+            );
+        }
+        default_hook(info);
+    }));
 }
 
 fn refresh_ui(
