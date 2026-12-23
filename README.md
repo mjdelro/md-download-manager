@@ -44,7 +44,7 @@
 | **Linux (x86_64)** | AppImage | [MDDownloadManager-0.2.18-beta-x86_64.AppImage](https://github.com/mjdelro/md-download-manager/releases/download/v0.2.18-beta/MDDownloadManager-0.2.18-beta-x86_64.AppImage) |
 | **Windows (x64)** | MSI Installer | [MDDownloadManager-0.2.18-x64.msi](https://github.com/mjdelro/md-download-manager/releases/download/v0.2.18-beta/MDDownloadManager-0.2.18-x64.msi) |
 | **macOS (Apple Silicon)** | DMG | [MDDownloadManager-0.2.18-beta-arm64.dmg](https://github.com/mjdelro/md-download-manager/releases/download/v0.2.18-beta/MDDownloadManager-0.2.18-beta-arm64.dmg) |
-| **Firefox (Signed)** | Signed XPI | [md-download-manager-0.2.6-signed.xpi](https://github.com/mjdelro/md-download-manager/releases/download/v0.2.18-beta/md-download-manager-0.2.6-signed.xpi) |
+| **Firefox (Signed)** | Signed XPI | [md-download-manager-0.2.6-signed.xpi](https://github.com/mjdelro/md-download-manager/releases/latest/download/md-download-manager-0.2.6-signed.xpi) |
 
 Browse all versions on the [Releases page](https://github.com/mjdelro/md-download-manager/releases).
 
@@ -109,7 +109,7 @@ Windows installers are currently **unsigned** while the project builds public ad
 The desktop app exposes a loopback API on `http://127.0.0.1:15151`.
 
 ### Firefox (140+)
-Install permanently using the Mozilla-signed add-on from [Releases](https://github.com/mjdelro/md-download-manager/releases/download/v0.2.18-beta/md-download-manager-0.2.6-signed.xpi) (open the downloaded `.xpi` in Firefox or drag it into `about:addons`).
+Install permanently using the Mozilla-signed add-on from [Releases](https://github.com/mjdelro/md-download-manager/releases/latest/download/md-download-manager-0.2.6-signed.xpi) (open the downloaded `.xpi` in Firefox or drag it into `about:addons`).
 
 For development, you can also open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** and select `extension/manifest.json`.
 
