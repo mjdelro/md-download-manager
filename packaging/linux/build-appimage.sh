@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-VERSION="${VERSION:-0.2.18-beta}"
+VERSION="${VERSION:-0.2.19-beta}"
 ARCH="$(uname -m)"
 APPDIR="${ROOT_DIR}/target/AppDir"
 OUT="${ROOT_DIR}/dist/MDDownloadManager-${VERSION}-${ARCH}.AppImage"

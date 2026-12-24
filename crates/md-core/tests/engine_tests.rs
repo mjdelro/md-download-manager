@@ -532,7 +532,7 @@ async fn verification_checks_sha256_match_and_mismatch() {
         let _ = rx.changed().await;
     }
 
-    // 2. Mismatched SHA-256 -> VerificationStatus::Failed
+    // 2. Mismatched SHA-256 -> DownloadStatus::Failed + VerificationStatus::Failed
     let bad_rec = mgr
         .add_download(AddDownloadRequest {
             url,
@@ -553,16 +553,20 @@ async fn verification_checks_sha256_match_and_mismatch() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(s) = rx.borrow().iter().find(|d| d.id == bad_rec.id)
-            && s.status == DownloadStatus::Completed
-                && s.verification_status != VerificationStatus::None
-                && s.verification_status != VerificationStatus::Verifying
-            {
-                assert_eq!(s.verification_status, VerificationStatus::Failed);
-                assert!(s.error_message.as_deref().unwrap_or("").contains("mismatch"));
-                break;
-            }
-        assert!(tokio::time::Instant::now() < deadline, "bad verify timed out");
-        let _ = rx.changed().await;
+            && s.status == DownloadStatus::Failed
+            && s.verification_status != VerificationStatus::None
+            && s.verification_status != VerificationStatus::Verifying
+        {
+            assert_eq!(s.verification_status, VerificationStatus::Failed);
+            assert!(s.error_message.as_deref().unwrap_or("").contains("mismatch"));
+            break;
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "bad verify timed out");
+        tokio::time::timeout(rem, rx.changed())
+            .await
+            .expect("bad verify timed out")
+            .expect("snapshot channel closed");
     }
 }
 

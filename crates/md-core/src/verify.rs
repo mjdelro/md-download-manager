@@ -76,7 +76,7 @@ pub fn parse_checksum(raw: &str) -> Option<(ChecksumKind, String)> {
         40 => Some((ChecksumKind::Sha1, lower)),
         32 => Some((ChecksumKind::Md5, lower)),
         8 => Some((ChecksumKind::Crc32, lower)),
-        _ => Some((ChecksumKind::Sha256, lower)),
+        _ => None,
     }
 }
 
@@ -108,6 +108,10 @@ pub fn check_segments_contiguous(segments: &[SegmentRecord], expected_total: Opt
                 }
             prev_end = Some(end);
         } else if sorted.len() > 1 {
+            return false;
+        } else if let Some(total) = expected_total
+            && seg.cursor_byte != total
+        {
             return false;
         }
     }

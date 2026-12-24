@@ -92,8 +92,14 @@ where
         return Err((CoreError::Io(err), record));
     }
 
-    let video_tmp = record.save_dir.join(format!("{}.video.mdpart", record.filename));
-    let audio_tmp = record.save_dir.join(format!("{}.audio.mdpart", record.filename));
+    let safe_filename = Path::new(&record.filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .unwrap_or("stream.mpd")
+        .to_string();
+    let video_tmp = record.save_dir.join(format!("{safe_filename}.video.mdpart"));
+    let audio_tmp = record.save_dir.join(format!("{safe_filename}.audio.mdpart"));
     record.status = DownloadStatus::Downloading;
     record.downloaded_bytes = 0;
     record.total_bytes = None;
@@ -150,14 +156,24 @@ where
         has_audio = true;
     }
 
-    let base_stem = record
-        .filename
+    let base_stem = safe_filename
         .strip_suffix(".mpd")
-        .or_else(|| record.filename.strip_suffix(".MPD"))
-        .unwrap_or(&record.filename);
+        .or_else(|| safe_filename.strip_suffix(".MPD"))
+        .unwrap_or(&safe_filename);
     let final_mp4 = record.save_dir.join(format!("{base_stem}.mp4"));
 
-    if has_audio && mux_with_ffmpeg(&video_tmp, &audio_tmp, &final_mp4) {
+    if has_audio {
+        if !mux_with_ffmpeg(&video_tmp, &audio_tmp, &final_mp4) {
+            let _ = std::fs::remove_file(&video_tmp);
+            let _ = std::fs::remove_file(&audio_tmp);
+            let err = CoreError::InvalidConfig(
+                "ffmpeg is required to mux DASH video and audio tracks (or muxing failed)."
+                    .to_string(),
+            );
+            record.status = DownloadStatus::Failed;
+            record.error_message = Some(err.to_string());
+            return Err((err, record));
+        }
         let _ = std::fs::remove_file(&video_tmp);
         let _ = std::fs::remove_file(&audio_tmp);
         record.filename = format!("{base_stem}.mp4");
@@ -325,10 +341,38 @@ async fn fetch_bytes_with_retry(
     Err(last_err.unwrap_or_else(|| CoreError::InvalidConfig("DASH segment fetch failed".to_string())))
 }
 
+fn is_drm_protected(xml: &str) -> bool {
+    let lower = xml.to_ascii_lowercase();
+    let needle = "contentprotection";
+    let mut offset = 0;
+    while let Some(pos) = lower[offset..].find(needle) {
+        let abs = offset + pos;
+        let after = lower.as_bytes().get(abs + needle.len()).copied();
+        let after_ok = matches!(after, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'));
+        if after_ok {
+            // Walk back over optional namespace prefix (e.g. `cenc:`) to verify `<`.
+            let prefix = &lower[..abs];
+            if let Some(lt) = prefix.rfind('<') {
+                let between = &prefix[lt + 1..];
+                if between.is_empty()
+                    || (between.ends_with(':')
+                        && between[..between.len() - 1]
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+                {
+                    return true;
+                }
+            }
+        }
+        offset = abs + needle.len();
+    }
+    false
+}
+
 /// Minimal strict MPD parser picking the highest-bandwidth video and audio representations.
 /// Rejects DRM-protected manifests (`<ContentProtection`).
 pub fn parse_mpd(xml: &str, base_url: &str) -> Result<ParsedMpd> {
-    if xml.contains("<ContentProtection") {
+    if is_drm_protected(xml) {
         return Err(CoreError::InvalidConfig(
             "DRM-protected DASH streams (<ContentProtection>) are not supported.".to_string(),
         ));
@@ -348,7 +392,11 @@ pub fn parse_mpd(xml: &str, base_url: &str) -> Result<ParsedMpd> {
         let adapt_tag = adapt_body.split('>').next().unwrap_or("");
         let adapt_mime = extract_attr(adapt_tag, "mimeType").unwrap_or_default();
         let adapt_content_type = extract_attr(adapt_tag, "contentType").unwrap_or_default();
-        let adapt_template = extract_tag_attrs(adapt_body, "SegmentTemplate");
+        let adapt_direct = adapt_body
+            .split("<Representation")
+            .next()
+            .unwrap_or(adapt_body);
+        let adapt_template = extract_tag_attrs(adapt_direct, "SegmentTemplate");
 
         for rep_chunk in adapt_body.split("<Representation").skip(1) {
             let rep_tag = rep_chunk.split('>').next().unwrap_or("");
@@ -448,9 +496,13 @@ fn expand_segment_template(
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(0)
                 .max(0) as u64;
+            const MAX_DASH_SEGMENTS: usize = 100_000;
             for _ in 0..=r {
+                if urls.len() >= MAX_DASH_SEGMENTS {
+                    break;
+                }
                 urls.push(resolve_url(base, &replace_vars(&media_tmpl, num, t)));
-                num += 1;
+                num = num.saturating_add(1);
                 t = t.saturating_add(d);
             }
         }
@@ -467,11 +519,28 @@ fn resolve_url(base: &Url, rel: &str) -> String {
 }
 
 fn extract_attr(tag: &str, name: &str) -> Option<String> {
-    let needle = format!("{name}=\"");
-    let start = tag.find(&needle)? + needle.len();
-    let rest = &tag[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+    let bytes = tag.as_bytes();
+    let name_bytes = name.as_bytes();
+    let mut i = 0;
+    while i + name_bytes.len() + 2 <= bytes.len() {
+        if &bytes[i..i + name_bytes.len()] == name_bytes {
+            let boundary_before = i == 0
+                || matches!(bytes[i - 1], b' ' | b'\t' | b'\r' | b'\n' | b'/');
+            if boundary_before && bytes[i + name_bytes.len()] == b'=' {
+                let quote_idx = i + name_bytes.len() + 1;
+                let quote = bytes[quote_idx];
+                if quote == b'"' || quote == b'\'' {
+                    let start = quote_idx + 1;
+                    if let Some(rel_end) = tag[start..].find(quote as char) {
+                        return Some(tag[start..start + rel_end].to_string());
+                    }
+                    return None;
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn extract_tag_attrs(body: &str, tag_name: &str) -> Option<String> {

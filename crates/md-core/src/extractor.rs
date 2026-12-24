@@ -91,19 +91,32 @@ impl SiteExtractor for ExtractorRule {
         let filename = self.filename_param.as_deref().and_then(|param| {
             url.query_pairs()
                 .find(|(k, _)| k == param)
-                .map(|(_, v)| v.to_string())
-                .filter(|s| !s.trim().is_empty())
+                .and_then(|(_, v)| {
+                    let s = v.trim();
+                    if s.is_empty() || s.contains('/') || s.contains('\\') || s.contains('\0') {
+                        return None;
+                    }
+                    let name = std::path::Path::new(s).file_name()?.to_str()?;
+                    if name.is_empty() || name == "." || name == ".." {
+                        None
+                    } else {
+                        Some(name.to_string())
+                    }
+                })
         });
 
-        let mut mirror_urls = Vec::new();
+        let mut mirror_urls: Vec<String> = Vec::new();
         for mirror_host in &self.mirror_hosts {
             let trimmed = mirror_host.trim();
             if trimmed.is_empty() {
                 continue;
             }
             let mut m = url.clone();
-            if m.set_host(Some(trimmed)).is_ok() && m.as_str() != target.as_str() {
-                mirror_urls.push(m.to_string());
+            if m.set_host(Some(trimmed)).is_ok() {
+                let s = m.to_string();
+                if s != target.as_str() && !mirror_urls.contains(&s) {
+                    mirror_urls.push(s);
+                }
             }
         }
 

@@ -83,7 +83,7 @@ struct GhAsset {
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
     match (parse_version(latest), parse_version(current)) {
         (Some(l), Some(c)) => l > c,
-        _ => latest.trim_start_matches('v') != current.trim_start_matches('v'),
+        _ => false,
     }
 }
 
@@ -204,7 +204,25 @@ where
     F: FnMut(u64, u64),
 {
     tokio::fs::create_dir_all(dest_dir).await?;
-    let dest = dest_dir.join(&asset.name);
+    let safe_name = {
+        let mut comps = Path::new(&asset.name).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(c)), None) => c.to_string_lossy().to_string(),
+            _ => {
+                return Err(CoreError::InvalidConfig(format!(
+                    "Invalid update asset filename: {}",
+                    asset.name
+                )));
+            }
+        }
+    };
+    if !asset.download_url.to_ascii_lowercase().starts_with("https://") {
+        return Err(CoreError::InvalidConfig(
+            "Update asset URL must use HTTPS".to_string(),
+        ));
+    }
+    let dest = dest_dir.join(&safe_name);
+    let tmp_dest = dest_dir.join(format!(".{safe_name}.tmp"));
 
     let client = updater_client()?;
 
@@ -219,16 +237,25 @@ where
     let total = resp.content_length().unwrap_or(asset.size);
     let mut downloaded: u64 = 0;
 
-    let mut file = tokio::fs::File::create(&dest).await?;
+    let mut file = tokio::fs::File::create(&tmp_dest).await?;
     let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk?;
-        file.write_all(&bytes).await?;
-        downloaded += bytes.len() as u64;
-        on_progress(downloaded, total);
+    let write_res: Result<()> = async {
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            file.write_all(&bytes).await?;
+            downloaded += bytes.len() as u64;
+            on_progress(downloaded, total);
+        }
+        file.flush().await?;
+        Ok(())
     }
-    file.flush().await?;
+    .await;
     drop(file);
+    if let Err(err) = write_res {
+        let _ = tokio::fs::remove_file(&tmp_dest).await;
+        return Err(err);
+    }
+    tokio::fs::rename(&tmp_dest, &dest).await?;
 
     #[cfg(unix)]
     if asset.name.to_ascii_lowercase().ends_with(".appimage") {

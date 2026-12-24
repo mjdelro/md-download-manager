@@ -91,21 +91,26 @@ pub fn build_router_with_show(
         .route("/downloads/{id}/redownload", post(handle_redownload))
         .route("/downloads/{id}/verify", post(handle_verify))
         .route("/downloads/{id}", delete(handle_remove))
-        .layer(middleware::from_fn(reject_untrusted_origins))
         .layer(cors)
+        .layer(middleware::from_fn(reject_untrusted_origins))
         .with_state(state)
 }
 
 /// Block cross-origin CSRF requests from arbitrary web pages to `127.0.0.1:15151`.
-/// Allows browser extension origins, loopback origins, and native/CLI requests without `Origin`.
+/// Allows browser extension origins, exact loopback origins, and native/CLI requests without `Origin`.
 async fn reject_untrusted_origins(req: Request, next: Next) -> Response {
     if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        let lower = origin.to_ascii_lowercase();
-        let allowed = lower.starts_with("moz-extension://")
-            || lower.starts_with("chrome-extension://")
-            || lower.starts_with("extension://")
-            || lower.starts_with("http://127.0.0.1")
-            || lower.starts_with("http://localhost");
+        let allowed = match url::Url::parse(origin) {
+            Ok(parsed) => match parsed.scheme() {
+                "moz-extension" | "chrome-extension" | "extension" => true,
+                "http" => matches!(
+                    parsed.host_str(),
+                    Some("127.0.0.1" | "localhost" | "[::1]")
+                ),
+                _ => false,
+            },
+            Err(_) => false,
+        };
         if !allowed {
             warn!("blocked cross-origin API request from untrusted origin: {origin}");
             return (
@@ -180,7 +185,11 @@ async fn handle_ping() -> Json<PingResponse> {
 }
 
 async fn handle_list_downloads(State(state): State<ApiState>) -> impl IntoResponse {
-    Json(state.manager.list_snapshots())
+    let mut list = state.manager.list_snapshots();
+    for item in &mut list {
+        item.cookie = None;
+    }
+    Json(list)
 }
 
 async fn handle_clear_completed(State(state): State<ApiState>) -> impl IntoResponse {
@@ -196,14 +205,49 @@ async fn handle_clear_completed(State(state): State<ApiState>) -> impl IntoRespo
     }
 }
 
+fn validate_api_filename(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
+        return None;
+    }
+    let mut comps = std::path::Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(c)), None) => {
+            let s = c.to_string_lossy().to_string();
+            if s.is_empty() || s == "." || s == ".." {
+                None
+            } else {
+                Some(s)
+            }
+        }
+        _ => None,
+    }
+}
+
 async fn handle_add(
     State(state): State<ApiState>,
     Json(req): Json<ApiAddRequest>,
 ) -> impl IntoResponse {
+    let filename = match req.filename {
+        Some(raw) if !raw.trim().is_empty() => match validate_api_filename(&raw) {
+            Some(clean) => Some(clean),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorBody {
+                        error: "invalid filename".to_string(),
+                    }),
+                )
+                    .into_response();
+            }
+        },
+        _ => None,
+    };
+
     let add_req = AddDownloadRequest {
         url: req.url,
         save_dir: req.save_dir.unwrap_or_else(|| state.default_save_dir.clone()),
-        filename: req.filename,
+        filename,
         queue_id: req.queue_id,
         max_connections: req.max_connections,
         expected_sha256: req.expected_sha256,
@@ -273,7 +317,7 @@ async fn handle_redownload(
 ) -> impl IntoResponse {
     match state
         .manager
-        .redownload_with_mode(&id, crate::manager::RedownloadMode::Overwrite)
+        .redownload_with_mode(&id, crate::manager::RedownloadMode::Rename)
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (

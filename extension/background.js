@@ -85,7 +85,29 @@ function sanitizeFilename(name) {
 
 function parseContentDispositionFilename(value) {
   if (!value) return undefined;
-  const parts = value.split(";").map((p) => p.trim());
+  const parts = [];
+  let cur = "";
+  let inQuotes = false;
+  let escaped = false;
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+    } else if (ch === "\\" && inQuotes) {
+      cur += ch;
+      escaped = true;
+    } else if (ch === "\"") {
+      inQuotes = !inQuotes;
+      cur += ch;
+    } else if (ch === ";" && !inQuotes) {
+      if (cur.trim()) parts.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) parts.push(cur.trim());
   let plain;
   let ext;
   for (const part of parts) {
@@ -151,11 +173,21 @@ async function pingDesktop(force = false) {
   return desktopOnline;
 }
 
+function isSameOrigin(a, b) {
+  if (!a || !b) return false;
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
+}
+
 async function buildCookieHeader(url, fallbackUrl, pageCookie) {
   const cookieMap = new Map();
+  const sameOriginFallback = fallbackUrl && isHttpUrl(fallbackUrl) && isSameOrigin(url, fallbackUrl);
 
-  // Merge non-HttpOnly page cookies (helps sites like Gofile when cookies are partitioned).
-  if (typeof pageCookie === "string" && pageCookie.trim()) {
+  // Only merge page cookies when the download target shares the page's origin.
+  if (sameOriginFallback && typeof pageCookie === "string" && pageCookie.trim()) {
     for (const pair of pageCookie.split(";")) {
       const idx = pair.indexOf("=");
       if (idx > 0) {
@@ -168,7 +200,7 @@ async function buildCookieHeader(url, fallbackUrl, pageCookie) {
 
   if (api.cookies?.getAll && isHttpUrl(url)) {
     const urlsToQuery = [url];
-    if (fallbackUrl && isHttpUrl(fallbackUrl) && fallbackUrl !== url) {
+    if (sameOriginFallback && fallbackUrl !== url) {
       urlsToQuery.push(fallbackUrl);
     }
 
@@ -646,20 +678,20 @@ api.downloads.onCreated.addListener(async (item) => {
   }
 
   const filename = extractFilename(item, targetUrl);
-  pendingEraseIds.add(item.id);
   try {
-    await api.downloads.cancel(item.id).catch(() => {});
-    await api.downloads.erase?.({ id: item.id }).catch(() => {});
-    // Retry erase shortly afterward in case Firefox finishes marking it "interrupted" asynchronously.
-    setTimeout(() => {
-      pendingEraseIds.delete(item.id);
-      api.downloads.erase?.({ id: item.id }).catch(() => {});
-    }, 300);
+    await api.downloads.pause?.(item.id).catch(() => {});
     const data = await sendToDesktop({
       url: targetUrl,
       filename,
       referer: item.referrer || undefined
     });
+    pendingEraseIds.add(item.id);
+    await api.downloads.cancel(item.id).catch(() => {});
+    await api.downloads.erase?.({ id: item.id }).catch(() => {});
+    setTimeout(() => {
+      pendingEraseIds.delete(item.id);
+      api.downloads.erase?.({ id: item.id }).catch(() => {});
+    }, 300);
     const label = filename || "download";
     if (data?.duplicate) {
       if (data.existing_id) {
@@ -670,6 +702,7 @@ api.downloads.onCreated.addListener(async (item) => {
       await notifyActiveTabToast(`Grabbed "${label}"`);
     }
   } catch (err) {
-    console.warn("[MD-DM] handoff failed:", err);
+    console.warn("[MD-DM] handoff failed, resuming browser download:", err);
+    await api.downloads.resume?.(item.id).catch(() => {});
   }
 });

@@ -1590,39 +1590,88 @@ fn format_speed(bps: u64) -> String {
 }
 
 fn notify_existing_instance(port: u16, cli_url: Option<&str>) -> bool {
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) else {
+    let Ok(mut ping) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) else {
         return false;
     };
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
-    let _ = stream.write_all(
-        b"POST /show HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-    );
-    let _ = stream.flush();
+    let _ = ping.set_write_timeout(Some(Duration::from_millis(300)));
+    let _ = ping.set_read_timeout(Some(Duration::from_millis(300)));
+    if ping
+        .write_all(b"GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let _ = ping.flush();
+    let mut ping_resp = String::new();
+    let _ = ping.read_to_string(&mut ping_resp);
+    if !ping_resp.contains("\"md-download-manager\"") {
+        return false;
+    }
+
+    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) {
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+        let _ = stream.write_all(
+            b"POST /show HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let _ = stream.flush();
+    }
 
     if let Some(url) = cli_url
-        && let Ok(mut s2) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) {
-            let body = format!("{{\"url\":\"{}\",\"start_immediately\":true}}", url.replace('"', "\\\""));
-            let req = format!(
-                "POST /add HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = s2.write_all(req.as_bytes());
-            let _ = s2.flush();
-        }
+        && let Ok(mut s2) = TcpStream::connect_timeout(&addr, Duration::from_millis(150))
+    {
+        let escaped = json_escape_string(url);
+        let body = format!("{{\"url\":\"{escaped}\",\"start_immediately\":true}}");
+        let req = format!(
+            "POST /add HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = s2.write_all(req.as_bytes());
+        let _ = s2.flush();
+    }
     true
 }
 
+fn json_escape_string(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn open_url_in_browser(url: &str) {
-    #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+    {
+        return;
+    }
     #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    if trimmed.chars().any(|c| matches!(c, '&' | '|' | '^' | '%' | '"' | '<' | '>')) {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(trimmed).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd").args(["/C", "start", "", trimmed]).spawn();
 }
 
 fn apply_downloaded_update(path: &std::path::Path) {

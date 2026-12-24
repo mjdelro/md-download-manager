@@ -331,25 +331,37 @@ impl DownloadManager {
             return Ok(());
         }
 
-        {
-            let active = self.active_cancels.lock().expect("active mutex poisoned");
-            if active.contains_key(id) {
-                return Ok(());
-            }
-        }
-
-        let existing_segments = self.db.load_segments(id)?;
-        let host_cap = self
-            .db
-            .get_host_limit(&record.host)?
-            .map(|l| l.effective_max_connections)
-            .unwrap_or(record.max_connections);
-
         let (cancel_tx, cancel_rx) = watch::channel(false);
         {
             let mut active = self.active_cancels.lock().expect("active mutex poisoned");
+            if active.contains_key(id) {
+                return Ok(());
+            }
             active.insert(id.to_string(), cancel_tx);
         }
+
+        let existing_segments = match self.db.load_segments(id) {
+            Ok(segs) => segs,
+            Err(e) => {
+                self.active_cancels
+                    .lock()
+                    .expect("active mutex poisoned")
+                    .remove(id);
+                return Err(e);
+            }
+        };
+        let host_cap = match self.db.get_host_limit(&record.host) {
+            Ok(limit) => limit
+                .map(|l| l.effective_max_connections)
+                .unwrap_or(record.max_connections),
+            Err(e) => {
+                self.active_cancels
+                    .lock()
+                    .expect("active mutex poisoned")
+                    .remove(id);
+                return Err(e);
+            }
+        };
 
         let manager = self.clone();
         let dl_id = id.to_string();
@@ -526,11 +538,15 @@ impl DownloadManager {
         }
 
         if let Some(mut record) = self.db.get_download(id)?
-            && record.status == DownloadStatus::Queued {
-                record.status = DownloadStatus::Paused;
-                self.db.update_download(&record)?;
-                self.publish_snapshot(record_to_snapshot(&self.db, record));
-            }
+            && matches!(
+                record.status,
+                DownloadStatus::Queued | DownloadStatus::Probing | DownloadStatus::Downloading
+            )
+        {
+            record.status = DownloadStatus::Paused;
+            self.db.update_download(&record)?;
+            self.publish_snapshot(record_to_snapshot(&self.db, record));
+        }
         Ok(())
     }
 
@@ -884,7 +900,8 @@ impl DownloadManager {
 
 fn resolve_unique_filename(save_dir: &std::path::Path, filename: &str) -> String {
     let candidate = save_dir.join(filename);
-    if !candidate.exists() {
+    let candidate_part = save_dir.join(format!("{filename}.mdpart"));
+    if !candidate.exists() && !candidate_part.exists() {
         return filename.to_string();
     }
     let path = std::path::Path::new(filename);
@@ -896,11 +913,15 @@ fn resolve_unique_filename(save_dir: &std::path::Path, filename: &str) -> String
             Some(e) => format!("{stem} ({n}).{e}"),
             None => format!("{stem} ({n})"),
         };
-        if !save_dir.join(&alt).exists() {
+        if !save_dir.join(&alt).exists() && !save_dir.join(format!("{alt}.mdpart")).exists() {
             return alt;
         }
     }
-    filename.to_string()
+    let short_id = &Uuid::new_v4().simple().to_string()[..8];
+    match ext {
+        Some(e) => format!("{stem}-{short_id}.{e}"),
+        None => format!("{stem}-{short_id}"),
+    }
 }
 
 fn record_to_snapshot(db: &Database, r: DownloadRecord) -> DownloadSnapshot {

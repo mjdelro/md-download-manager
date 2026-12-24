@@ -59,6 +59,8 @@ struct LiveSegment {
     id: i64,
     start: u64,
     cursor: AtomicU64,
+    /// Highest byte offset currently buffered in memory by the owning worker (not yet flushed).
+    buffered_end: AtomicU64,
     /// Exclusive end byte. `u64::MAX` means unbounded (unknown total length).
     end: AtomicU64,
     ewma_bps: AtomicU64,
@@ -71,6 +73,7 @@ impl LiveSegment {
             id: rec.id,
             start: rec.start_byte,
             cursor: AtomicU64::new(rec.cursor_byte),
+            buffered_end: AtomicU64::new(rec.cursor_byte),
             end: AtomicU64::new(rec.end_byte.unwrap_or(u64::MAX)),
             ewma_bps: AtomicU64::new(0),
             state: AtomicU8::new(encode_state(rec.state)),
@@ -206,7 +209,10 @@ impl SharedState {
         let idx = best_idx?;
         let victim = &segs[idx];
         let old_end = victim.end.load(Ordering::Acquire);
-        let cursor = victim.cursor.load(Ordering::Acquire);
+        let cursor = victim
+            .cursor
+            .load(Ordering::Acquire)
+            .max(victim.buffered_end.load(Ordering::Acquire));
         let remaining = old_end.saturating_sub(cursor);
         if remaining < threshold {
             return None;
@@ -219,6 +225,7 @@ impl SharedState {
             id: new_id,
             start: mid,
             cursor: AtomicU64::new(mid),
+            buffered_end: AtomicU64::new(mid),
             end: AtomicU64::new(old_end),
             ewma_bps: AtomicU64::new(0),
             state: AtomicU8::new(STATE_PENDING),
@@ -258,17 +265,7 @@ fn hosts_share_cookie_scope(a: &str, b: &str) -> bool {
     let (Some(ha), Some(hb)) = (ua.host_str(), ub.host_str()) else {
         return false;
     };
-    let ha = ha.to_ascii_lowercase();
-    let hb = hb.to_ascii_lowercase();
-    if ha == hb {
-        return true;
-    }
-    let parts_a: Vec<&str> = ha.split('.').collect();
-    let parts_b: Vec<&str> = hb.split('.').collect();
-    if parts_a.len() >= 2 && parts_b.len() >= 2 {
-        return parts_a[parts_a.len() - 2..] == parts_b[parts_b.len() - 2..];
-    }
-    false
+    ua.scheme().eq_ignore_ascii_case(ub.scheme()) && ha.eq_ignore_ascii_case(hb)
 }
 
 pub(crate) fn apply_request_headers(
@@ -807,6 +804,7 @@ where
             id: 1,
             start: 0,
             cursor: AtomicU64::new(0),
+            buffered_end: AtomicU64::new(0),
             end: AtomicU64::new(record.total_bytes.unwrap_or(u64::MAX)),
             ewma_bps: AtomicU64::new(0),
             state: AtomicU8::new(STATE_PENDING),
@@ -965,7 +963,17 @@ where
                         }
                     }
                     WorkerEvent::RateLimited { seg_id, retry_after_secs } => {
+                        const MAX_RATE_LIMIT_RETRIES: u32 = 12;
                         rate_limited_count += 1;
+                        if rate_limited_count > MAX_RATE_LIMIT_RETRIES {
+                            shared.record_fatal(CoreError::HttpStatus {
+                                status: 429,
+                                message: format!(
+                                    "rate limited too many times ({rate_limited_count} retries)"
+                                ),
+                            });
+                            continue;
+                        }
                         shared.rate_limited.store(true, Ordering::Relaxed);
                         let cur = shared.effective_host_cap.load(Ordering::Relaxed) as u32;
                         let new_cap = (cur / 2).max(1);
@@ -1240,6 +1248,20 @@ where
             }
         }
 
+        if record.verification_status == crate::models::VerificationStatus::Failed {
+            let msg = record
+                .error_message
+                .clone()
+                .unwrap_or_else(|| "file verification failed".to_string());
+            let err = CoreError::HttpStatus {
+                status: 0,
+                message: msg,
+            };
+            record.status = DownloadStatus::Failed;
+            emit_snapshot(&on_snapshot, &record, 0, 0, shared.snapshots());
+            return Err((err, record, final_segments));
+        }
+
         record.status = DownloadStatus::Completed;
         emit_snapshot(&on_snapshot, &record, 0, 0, shared.snapshots());
         Ok(EngineOutput {
@@ -1452,6 +1474,17 @@ async fn download_segment(
             if buf.is_empty() {
                 return Ok(0);
             }
+            let cur_end = segment.end.load(Ordering::Acquire);
+            if cur_end != u64::MAX {
+                if start_off >= cur_end {
+                    buf.clear();
+                    return Ok(0);
+                }
+                let max_len = usize::try_from(cur_end - start_off).unwrap_or(usize::MAX);
+                if buf.len() > max_len {
+                    buf.truncate(max_len);
+                }
+            }
             shared.write_at(start_off, buf)?;
             let n = buf.len() as u64;
             buf.clear();
@@ -1497,7 +1530,7 @@ async fn download_segment(
                     }
 
                     let slice = if cur_end != u64::MAX {
-                        let allowed = (cur_end - cur) as usize;
+                        let allowed = usize::try_from(cur_end - cur).unwrap_or(usize::MAX);
                         if chunk.len() > allowed {
                             &chunk[..allowed]
                         } else {
@@ -1512,6 +1545,8 @@ async fn download_segment(
                             buf_start = segment.cursor.load(Ordering::Acquire);
                         }
                         write_buf.extend_from_slice(slice);
+                        let new_buf_end = buf_start + write_buf.len() as u64;
+                        segment.buffered_end.fetch_max(new_buf_end, Ordering::Release);
                         let written = slice.len() as u64;
                         shared.bytes_written_total.fetch_add(written, Ordering::Relaxed);
                         window_bytes += written;

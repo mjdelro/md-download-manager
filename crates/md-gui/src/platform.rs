@@ -239,10 +239,21 @@ pub fn set_autostart_enabled(enabled: bool) {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let exec_path = exe
+            let raw_exec = exe
                 .as_deref()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|| "md-download-manager".to_string());
+            let escaped = raw_exec
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('`', "\\`")
+                .replace('$', "\\$")
+                .replace('%', "%%");
+            let exec_path = if raw_exec.contains(' ') {
+                format!("\"{escaped}\"")
+            } else {
+                escaped
+            };
             let content = format!(
                 "[Desktop Entry]\nType=Application\nName=MD Download Manager\nComment=Fast native multi-connection download manager\nExec={exec_path}\nIcon=md-download-manager\nCategories=Network;FileTransfer;\nTerminal=false\nStartupWMClass=md-download-manager\nX-GNOME-Autostart-enabled=true\n"
             );
@@ -267,7 +278,12 @@ pub fn set_autostart_enabled(enabled: bool) {
             let exec_path = exe
                 .as_deref()
                 .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&apos;");
             let content = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>com.mddownloadmanager.app</string><key>ProgramArguments</key><array><string>{exec_path}</string></array><key>RunAtLoad</key><true/></dict></plist>\n"
             );

@@ -171,7 +171,12 @@ function renderDownloads(items) {
       btn.className = "mini-btn";
       btn.textContent = "Pause";
       btn.addEventListener("click", async () => {
-        await fetch(`${API_BASE}/downloads/${d.id}/pause`, { method: "POST" });
+        try {
+          const resp = await fetch(`${API_BASE}/downloads/${encodeURIComponent(d.id)}/pause`, { method: "POST" });
+          if (!resp.ok) setMsg(`Pause failed: HTTP ${resp.status}`, "err");
+        } catch (err) {
+          setMsg(`Pause failed: ${err.message}`, "err");
+        }
         refresh();
       });
       actions.appendChild(btn);
@@ -180,7 +185,12 @@ function renderDownloads(items) {
       btn.className = "mini-btn";
       btn.textContent = "Resume";
       btn.addEventListener("click", async () => {
-        await fetch(`${API_BASE}/downloads/${d.id}/resume`, { method: "POST" });
+        try {
+          const resp = await fetch(`${API_BASE}/downloads/${encodeURIComponent(d.id)}/resume`, { method: "POST" });
+          if (!resp.ok) setMsg(`Resume failed: HTTP ${resp.status}`, "err");
+        } catch (err) {
+          setMsg(`Resume failed: ${err.message}`, "err");
+        }
         refresh();
       });
       actions.appendChild(btn);
@@ -233,8 +243,13 @@ addForm.addEventListener("submit", async (e) => {
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status}`);
     }
-    urlInput.value = "";
-    setMsg("Added to MD Download Manager.", "ok");
+    const data = await resp.json().catch(() => null);
+    if (data?.duplicate) {
+      setMsg("Already in MD Download Manager.", "err");
+    } else {
+      urlInput.value = "";
+      setMsg("Added to MD Download Manager.", "ok");
+    }
     refresh();
   } catch (err) {
     setMsg(`Failed: ${err.message}`, "err");

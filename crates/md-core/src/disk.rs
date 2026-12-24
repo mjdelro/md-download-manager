@@ -84,7 +84,13 @@ pub fn preallocate_file(file: &std::fs::File, total_bytes: u64) -> std::io::Resu
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd;
-        let rc = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, total_bytes as libc::off_t) };
+        let len = libc::off_t::try_from(total_bytes).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "preallocation size exceeds off_t range",
+            )
+        })?;
+        let rc = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, len) };
         if rc == 0 {
             return Ok(());
         }

@@ -315,11 +315,13 @@ impl Database {
         status: DownloadStatus,
     ) -> Result<()> {
         let conn = self.conn.lock().expect("db mutex poisoned");
+        let bytes_i64 = i64::try_from(downloaded_bytes).unwrap_or(i64::MAX);
         conn.execute(
-            "UPDATE downloads SET downloaded_bytes = ?2, status = ?3, updated_at = ?4 WHERE id = ?1",
+            "UPDATE downloads SET downloaded_bytes = ?2, status = ?3, updated_at = ?4
+             WHERE id = ?1 AND status IN ('probing', 'downloading')",
             params![
                 id,
-                downloaded_bytes as i64,
+                bytes_i64,
                 status.as_str(),
                 Utc::now().to_rfc3339(),
             ],
@@ -509,22 +511,30 @@ impl Database {
 
         let tx = conn.transaction()?;
         if existing_count as usize == segments.len() && !segments.is_empty() {
-            let mut stmt = tx.prepare_cached(
-                "UPDATE segments SET cursor_byte = ?2, end_byte = ?3, state = ?4
-                 WHERE download_id = ?1 AND start_byte = ?5",
-            )?;
-            for seg in segments {
-                stmt.execute(params![
-                    download_id,
-                    seg.cursor_byte as i64,
-                    seg.end_byte.map(|v| v as i64),
-                    seg.state.as_str(),
-                    seg.start_byte as i64,
-                ])?;
+            let mut all_updated = true;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE segments SET cursor_byte = ?2, end_byte = ?3, state = ?4
+                     WHERE download_id = ?1 AND start_byte = ?5",
+                )?;
+                for seg in segments {
+                    let changed = stmt.execute(params![
+                        download_id,
+                        i64::try_from(seg.cursor_byte).unwrap_or(i64::MAX),
+                        seg.end_byte.map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                        seg.state.as_str(),
+                        i64::try_from(seg.start_byte).unwrap_or(i64::MAX),
+                    ])?;
+                    if changed == 0 {
+                        all_updated = false;
+                        break;
+                    }
+                }
             }
-            drop(stmt);
-            tx.commit()?;
-            return Ok(());
+            if all_updated {
+                tx.commit()?;
+                return Ok(());
+            }
         }
 
         tx.execute(
@@ -641,11 +651,7 @@ fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> 
     let updated_str: String = row.get(20)?;
     let filename: String = row.get(3)?;
     let raw_cat: String = row.get(17)?;
-    let category = if raw_cat == "general" {
-        Category::from_filename(&filename)
-    } else {
-        Category::parse(&raw_cat)
-    };
+    let category = Category::parse(&raw_cat);
     let mirrors_json: String = row.get(24)?;
     let mirror_urls: Vec<String> = serde_json::from_str(&mirrors_json).unwrap_or_default();
     Ok(DownloadRecord {

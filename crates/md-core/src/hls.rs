@@ -135,6 +135,8 @@ where
         let bytes = match res {
             Ok(b) => b,
             Err(err) => {
+                drop(out_file);
+                let _ = std::fs::remove_file(&ts_path);
                 record.status = DownloadStatus::Failed;
                 record.error_message = Some(format!("HLS segment {}/{}: {err}", idx + 1, total_segs));
                 emit_hls_snapshot(&on_snapshot, &record, 0, 0);
@@ -261,12 +263,25 @@ async fn resolve_media_playlist(
     }
     let body = String::from_utf8_lossy(&body_bytes).into_owned();
 
-    // Check for encrypted DRM stream.
-    if body.contains("#EXT-X-KEY") && !body.contains("METHOD=NONE") {
-        return Err(CoreError::HttpStatus {
-            status: 0,
-            message: "encrypted HLS stream is not supported".to_string(),
-        });
+    // Check for encrypted DRM stream: reject if ANY #EXT-X-KEY tag lacks METHOD=NONE.
+    for line in body.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
+            let is_none = rest
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("METHOD=NONE"));
+            if !is_none {
+                return Err(CoreError::HttpStatus {
+                    status: 0,
+                    message: "encrypted HLS stream is not supported".to_string(),
+                });
+            }
+        }
+    }
+
+    if body.contains("#EXT-X-BYTERANGE") {
+        return Err(CoreError::InvalidConfig(
+            "HLS byte-range playlists (#EXT-X-BYTERANGE) are not yet supported.".to_string(),
+        ));
     }
 
     let lines: Vec<&str> = body.lines().map(str::trim).collect();
