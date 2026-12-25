@@ -1,0 +1,73 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use reqwest::Client;
+
+use crate::engine::apply_request_headers;
+use crate::error::{CoreError, Result};
+use crate::models::RequestHeaders;
+
+pub(crate) const SEGMENT_TIMEOUT: Duration = Duration::from_secs(25);
+pub(crate) const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
+
+pub(crate) fn resume_path(dest: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.resume", dest.display()))
+}
+
+pub(crate) fn read_resume_count(path: &Path) -> usize {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+pub(crate) fn write_resume_count(path: &Path, count: usize) {
+    let _ = std::fs::write(path, count.to_string());
+}
+
+pub(crate) fn jitter_ms(base_ms: u64) -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    nanos % (base_ms / 4).max(1)
+}
+
+pub(crate) async fn fetch_manifest_text(
+    client: &Client,
+    url: &str,
+    headers: &RequestHeaders,
+    label: &str,
+) -> Result<(String, String)> {
+    let resp = apply_request_headers(client.get(url), headers)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        return Err(CoreError::HttpStatus {
+            status: resp.status().as_u16(),
+            message: format!("failed to fetch {label} ({url})"),
+        });
+    }
+    let final_url = resp.url().to_string();
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_MANIFEST_BYTES as u64)
+    {
+        return Err(CoreError::InvalidConfig(format!(
+            "{label} exceeded {MAX_MANIFEST_BYTES} byte limit ({url})"
+        )));
+    }
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk?;
+        if buf.len().saturating_add(bytes.len()) > MAX_MANIFEST_BYTES {
+            return Err(CoreError::InvalidConfig(format!(
+                "{label} exceeded {MAX_MANIFEST_BYTES} byte limit ({url})"
+            )));
+        }
+        buf.extend_from_slice(&bytes);
+    }
+    Ok((final_url, String::from_utf8_lossy(&buf).into_owned()))
+}

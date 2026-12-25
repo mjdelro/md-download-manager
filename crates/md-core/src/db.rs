@@ -183,18 +183,7 @@ impl Database {
             "SELECT id, name, max_concurrent, speed_limit_bps, schedule_json, enabled
              FROM queues ORDER BY name ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            let schedule_json: String = row.get(4)?;
-            let schedule = serde_json::from_str(&schedule_json).unwrap_or_default();
-            Ok(QueueRecord {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                max_concurrent: row.get::<_, i64>(2)?.max(1) as u32,
-                speed_limit_bps: row.get::<_, Option<i64>>(3)?.map(|v| v.max(0) as u64),
-                schedule,
-                enabled: row.get::<_, i64>(5)? != 0,
-            })
-        })?;
+        let rows = stmt.query_map([], row_to_queue)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(CoreError::from)
     }
@@ -205,20 +194,9 @@ impl Database {
             "SELECT id, name, max_concurrent, speed_limit_bps, schedule_json, enabled
              FROM queues WHERE id = ?1",
         )?;
-        stmt.query_row(params![queue_id], |row| {
-            let schedule_json: String = row.get(4)?;
-            let schedule = serde_json::from_str(&schedule_json).unwrap_or_default();
-            Ok(QueueRecord {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                max_concurrent: row.get::<_, i64>(2)?.max(1) as u32,
-                speed_limit_bps: row.get::<_, Option<i64>>(3)?.map(|v| v.max(0) as u64),
-                schedule,
-                enabled: row.get::<_, i64>(5)? != 0,
-            })
-        })
-        .optional()
-        .map_err(CoreError::from)
+        stmt.query_row(params![queue_id], row_to_queue)
+            .optional()
+            .map_err(CoreError::from)
     }
 
     pub fn insert_download(&self, dl: &DownloadRecord) -> Result<()> {
@@ -395,18 +373,9 @@ impl Database {
             "SELECT host, max_concurrent_downloads, max_connections_per_file, referer, cookie, user_agent
              FROM host_rules WHERE host = ?1",
         )?;
-        stmt.query_row(params![host.to_ascii_lowercase()], |row| {
-            Ok(HostRule {
-                host: row.get(0)?,
-                max_concurrent_downloads: row.get::<_, Option<i64>>(1)?.map(|v| v.max(1) as u32),
-                max_connections_per_file: row.get::<_, Option<i64>>(2)?.map(|v| v.max(1) as u32),
-                referer: row.get(3)?,
-                cookie: row.get(4)?,
-                user_agent: row.get(5)?,
-            })
-        })
-        .optional()
-        .map_err(CoreError::from)
+        stmt.query_row(params![host.to_ascii_lowercase()], row_to_host_rule)
+            .optional()
+            .map_err(CoreError::from)
     }
 
     pub fn list_host_rules(&self) -> Result<Vec<HostRule>> {
@@ -415,16 +384,7 @@ impl Database {
             "SELECT host, max_concurrent_downloads, max_connections_per_file, referer, cookie, user_agent
              FROM host_rules ORDER BY host ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(HostRule {
-                host: row.get(0)?,
-                max_concurrent_downloads: row.get::<_, Option<i64>>(1)?.map(|v| v.max(1) as u32),
-                max_connections_per_file: row.get::<_, Option<i64>>(2)?.map(|v| v.max(1) as u32),
-                referer: row.get(3)?,
-                cookie: row.get(4)?,
-                user_agent: row.get(5)?,
-            })
-        })?;
+        let rows = stmt.query_map([], row_to_host_rule)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(CoreError::from)
     }
@@ -486,23 +446,7 @@ impl Database {
     pub fn replace_segments(&self, download_id: &str, segments: &[SegmentRecord]) -> Result<()> {
         let mut conn = self.conn.lock().expect("db mutex poisoned");
         let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM segments WHERE download_id = ?1",
-            params![download_id],
-        )?;
-        for seg in segments {
-            tx.execute(
-                "INSERT INTO segments (download_id, start_byte, cursor_byte, end_byte, state)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    download_id,
-                    seg.start_byte as i64,
-                    seg.cursor_byte as i64,
-                    seg.end_byte.map(|v| v as i64),
-                    seg.state.as_str(),
-                ],
-            )?;
-        }
+        replace_segments_tx(&tx, download_id, segments)?;
         tx.commit()?;
         Ok(())
     }
@@ -523,59 +467,7 @@ impl Database {
              WHERE id = ?1 AND status IN ('probing', 'downloading')",
             params![download_id, bytes_i64, status.as_str(), Utc::now().to_rfc3339()],
         )?;
-
-        let existing_count: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM segments WHERE download_id = ?1",
-            params![download_id],
-            |row| row.get(0),
-        )?;
-
-        if existing_count as usize == segments.len() && !segments.is_empty() {
-            let mut all_updated = true;
-            {
-                let mut stmt = tx.prepare_cached(
-                    "UPDATE segments SET cursor_byte = ?2, end_byte = ?3, state = ?4
-                     WHERE download_id = ?1 AND start_byte = ?5",
-                )?;
-                for seg in segments {
-                    let changed = stmt.execute(params![
-                        download_id,
-                        i64::try_from(seg.cursor_byte).unwrap_or(i64::MAX),
-                        seg.end_byte.map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
-                        seg.state.as_str(),
-                        i64::try_from(seg.start_byte).unwrap_or(i64::MAX),
-                    ])?;
-                    if changed == 0 {
-                        all_updated = false;
-                        break;
-                    }
-                }
-            }
-            if all_updated {
-                tx.commit()?;
-                return Ok(());
-            }
-        }
-
-        tx.execute(
-            "DELETE FROM segments WHERE download_id = ?1",
-            params![download_id],
-        )?;
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO segments (download_id, start_byte, cursor_byte, end_byte, state)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            for seg in segments {
-                stmt.execute(params![
-                    download_id,
-                    seg.start_byte as i64,
-                    seg.cursor_byte as i64,
-                    seg.end_byte.map(|v| v as i64),
-                    seg.state.as_str(),
-                ])?;
-            }
-        }
+        checkpoint_segments_tx(&tx, download_id, segments)?;
         tx.commit()?;
         Ok(())
     }
@@ -584,58 +476,7 @@ impl Database {
     pub fn checkpoint_segments(&self, download_id: &str, segments: &[SegmentRecord]) -> Result<()> {
         let mut conn = self.conn.lock().expect("db mutex poisoned");
         let tx = conn.transaction()?;
-        let existing_count: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM segments WHERE download_id = ?1",
-            params![download_id],
-            |row| row.get(0),
-        )?;
-
-        if existing_count as usize == segments.len() && !segments.is_empty() {
-            let mut all_updated = true;
-            {
-                let mut stmt = tx.prepare_cached(
-                    "UPDATE segments SET cursor_byte = ?2, end_byte = ?3, state = ?4
-                     WHERE download_id = ?1 AND start_byte = ?5",
-                )?;
-                for seg in segments {
-                    let changed = stmt.execute(params![
-                        download_id,
-                        i64::try_from(seg.cursor_byte).unwrap_or(i64::MAX),
-                        seg.end_byte.map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
-                        seg.state.as_str(),
-                        i64::try_from(seg.start_byte).unwrap_or(i64::MAX),
-                    ])?;
-                    if changed == 0 {
-                        all_updated = false;
-                        break;
-                    }
-                }
-            }
-            if all_updated {
-                tx.commit()?;
-                return Ok(());
-            }
-        }
-
-        tx.execute(
-            "DELETE FROM segments WHERE download_id = ?1",
-            params![download_id],
-        )?;
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO segments (download_id, start_byte, cursor_byte, end_byte, state)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            for seg in segments {
-                stmt.execute(params![
-                    download_id,
-                    seg.start_byte as i64,
-                    seg.cursor_byte as i64,
-                    seg.end_byte.map(|v| v as i64),
-                    seg.state.as_str(),
-                ])?;
-            }
-        }
+        checkpoint_segments_tx(&tx, download_id, segments)?;
         tx.commit()?;
         Ok(())
     }
@@ -780,6 +621,89 @@ impl Database {
         )?;
         Ok(count)
     }
+}
+
+fn replace_segments_tx(
+    tx: &rusqlite::Transaction<'_>,
+    download_id: &str,
+    segments: &[SegmentRecord],
+) -> Result<()> {
+    tx.execute("DELETE FROM segments WHERE download_id = ?1", params![download_id])?;
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO segments (download_id, start_byte, cursor_byte, end_byte, state)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for seg in segments {
+        stmt.execute(params![
+            download_id,
+            seg.start_byte as i64,
+            seg.cursor_byte as i64,
+            seg.end_byte.map(|v| v as i64),
+            seg.state.as_str(),
+        ])?;
+    }
+    Ok(())
+}
+
+fn checkpoint_segments_tx(
+    tx: &rusqlite::Transaction<'_>,
+    download_id: &str,
+    segments: &[SegmentRecord],
+) -> Result<()> {
+    let existing_count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM segments WHERE download_id = ?1",
+        params![download_id],
+        |row| row.get(0),
+    )?;
+    if existing_count as usize == segments.len() && !segments.is_empty() {
+        let mut all_updated = true;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE segments SET cursor_byte = ?2, end_byte = ?3, state = ?4
+                 WHERE download_id = ?1 AND start_byte = ?5",
+            )?;
+            for seg in segments {
+                let changed = stmt.execute(params![
+                    download_id,
+                    i64::try_from(seg.cursor_byte).unwrap_or(i64::MAX),
+                    seg.end_byte.map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                    seg.state.as_str(),
+                    i64::try_from(seg.start_byte).unwrap_or(i64::MAX),
+                ])?;
+                if changed == 0 {
+                    all_updated = false;
+                    break;
+                }
+            }
+        }
+        if all_updated {
+            return Ok(());
+        }
+    }
+    replace_segments_tx(tx, download_id, segments)
+}
+
+fn row_to_queue(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueRecord> {
+    let schedule_json: String = row.get(4)?;
+    Ok(QueueRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        max_concurrent: row.get::<_, i64>(2)?.max(1) as u32,
+        speed_limit_bps: row.get::<_, Option<i64>>(3)?.map(|v| v.max(0) as u64),
+        schedule: serde_json::from_str(&schedule_json).unwrap_or_default(),
+        enabled: row.get::<_, i64>(5)? != 0,
+    })
+}
+
+fn row_to_host_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<HostRule> {
+    Ok(HostRule {
+        host: row.get(0)?,
+        max_concurrent_downloads: row.get::<_, Option<i64>>(1)?.map(|v| v.max(1) as u32),
+        max_connections_per_file: row.get::<_, Option<i64>>(2)?.map(|v| v.max(1) as u32),
+        referer: row.get(3)?,
+        cookie: row.get(4)?,
+        user_agent: row.get(5)?,
+    })
 }
 
 fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {

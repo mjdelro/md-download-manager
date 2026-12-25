@@ -11,6 +11,7 @@ pub mod hls;
 pub mod manager;
 pub mod models;
 pub mod speed;
+pub(crate) mod stream_util;
 pub mod updater;
 pub mod verify;
 

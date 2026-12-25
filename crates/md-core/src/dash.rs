@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -13,38 +13,18 @@ use tokio::sync::watch;
 use tracing::info;
 use url::Url;
 
-use crate::engine::{apply_request_headers, resolve_unique_filename};
+use crate::engine::{apply_request_headers, emit_snapshot, resolve_unique_filename};
 use crate::error::{CoreError, Result};
 use crate::models::{
     DownloadRecord, DownloadSnapshot, DownloadStatus, RequestHeaders, VerificationStatus,
 };
 use crate::speed::SpeedLimiter;
+use crate::stream_util::{
+    fetch_manifest_text, jitter_ms, read_resume_count, resume_path as dash_resume_path,
+    write_resume_count, SEGMENT_TIMEOUT,
+};
 
 const DASH_CONCURRENCY: usize = 12;
-const SEGMENT_TIMEOUT: Duration = Duration::from_secs(25);
-
-fn dash_resume_path(dest: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.resume", dest.display()))
-}
-
-fn read_resume_count(path: &Path) -> usize {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(0)
-}
-
-fn write_resume_count(path: &Path, count: usize) {
-    let _ = std::fs::write(path, count.to_string());
-}
-
-fn jitter_ms(base_ms: u64) -> u64 {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64)
-        .unwrap_or(0);
-    nanos % (base_ms / 4).max(1)
-}
 
 pub fn is_dash_url(url: &str) -> bool {
     let base = url.split('?').next().unwrap_or(url);
@@ -404,34 +384,8 @@ fn mux_with_ffmpeg(video: &Path, audio: &Path, out: &Path) -> bool {
 }
 
 async fn fetch_text(client: &Client, url: &str, headers: &RequestHeaders) -> Result<String> {
-    const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
-    let resp = apply_request_headers(client.get(url), headers).send().await?;
-    if !resp.status().is_success() {
-        return Err(CoreError::HttpStatus {
-            status: resp.status().as_u16(),
-            message: format!("Failed to fetch DASH manifest ({url})"),
-        });
-    }
-    if resp
-        .content_length()
-        .is_some_and(|len| len > MAX_MANIFEST_BYTES as u64)
-    {
-        return Err(CoreError::InvalidConfig(format!(
-            "DASH manifest exceeded {MAX_MANIFEST_BYTES} byte limit ({url})"
-        )));
-    }
-    let mut buf = Vec::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk?;
-        if buf.len().saturating_add(bytes.len()) > MAX_MANIFEST_BYTES {
-            return Err(CoreError::InvalidConfig(format!(
-                "DASH manifest exceeded {MAX_MANIFEST_BYTES} byte limit ({url})"
-            )));
-        }
-        buf.extend_from_slice(&bytes);
-    }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    let (_, body) = fetch_manifest_text(client, url, headers, "DASH manifest").await?;
+    Ok(body)
 }
 
 async fn fetch_bytes_with_retry(
@@ -713,30 +667,7 @@ fn emit_dash_snapshot<F>(
 ) where
     F: Fn(DownloadSnapshot),
 {
-    on_snapshot(DownloadSnapshot {
-        id: record.id.clone(),
-        filename: record.filename.clone(),
-        save_dir: record.save_dir.clone(),
-        category: record.category,
-        url: record.url.clone(),
-        queue_id: record.queue_id.clone(),
-        status: record.status,
-        total_bytes: record.total_bytes,
-        downloaded_bytes: record.downloaded_bytes,
-        speed_bps,
-        active_connections: active_conns,
-        supports_range: false,
-        expected_sha256: record.expected_sha256.clone(),
-        actual_sha256: record.actual_sha256.clone(),
-        verification_status: record.verification_status,
-        referer: record.referer.clone(),
-        cookie: record.cookie.clone(),
-        user_agent: record.user_agent.clone(),
-        mirror_urls: record.mirror_urls.clone(),
-        error_message: record.error_message.clone(),
-        created_at: record.created_at,
-        segments: Vec::new(),
-    });
+    emit_snapshot(on_snapshot, record, speed_bps, active_conns, Vec::new());
 }
 
 #[cfg(test)]

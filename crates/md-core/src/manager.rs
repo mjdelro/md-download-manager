@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::category::Category;
 use crate::db::{Database, DEFAULT_QUEUE_ID};
-use crate::engine::{infer_filename, run_download};
+use crate::engine::{infer_filename, resolve_unique_filename, run_download};
 use crate::error::{CoreError, Result};
 use crate::dash::{is_dash_url, run_dash_download};
 use crate::hls::{is_hls_url, run_hls_download};
@@ -22,7 +22,7 @@ use crate::models::{
     ScheduleRule, VerificationStatus,
 };
 use crate::speed::SpeedLimiter;
-use crate::verify::{normalize_sha256, verify_downloaded_file};
+use crate::verify::{apply_verification_report, normalize_sha256, verify_downloaded_file};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedownloadMode {
@@ -441,51 +441,30 @@ impl DownloadManager {
         tokio::spawn(async move {
             let mgr_for_snap = manager.clone();
 
-            if is_hls_url(&record.url) {
-                let hls_res =
+            if is_hls_url(&record.url) || is_dash_url(&record.url) {
+                let kind = if is_hls_url(&record.url) { "HLS" } else { "DASH" };
+                let res = if is_hls_url(&record.url) {
                     run_hls_download(client, record, limiter, cancel_rx, move |snap| {
                         mgr_for_snap.publish_existing_snapshot(snap);
                     })
-                    .await;
-
-                match hls_res {
-                    Ok(updated) => {
-                        let _ = manager.db.update_download(&updated);
-                        manager.publish_existing_snapshot(record_to_snapshot(&manager.db, updated));
-                    }
-                    Err((err, updated)) => {
-                        if !matches!(err, CoreError::Paused) {
-                            warn!("HLS download {dl_id} ended with error: {err}");
-                        }
-                        let _ = manager.db.update_download(&updated);
-                        manager.publish_existing_snapshot(record_to_snapshot(&manager.db, updated));
-                    }
-                }
-                manager.finish_task(&dl_id);
-                let _ = manager.tick_scheduler();
-                return;
-            }
-
-            if is_dash_url(&record.url) {
-                let dash_res =
+                    .await
+                } else {
                     run_dash_download(client, record, limiter, cancel_rx, move |snap| {
                         mgr_for_snap.publish_existing_snapshot(snap);
                     })
-                    .await;
-
-                match dash_res {
-                    Ok(updated) => {
-                        let _ = manager.db.update_download(&updated);
-                        manager.publish_existing_snapshot(record_to_snapshot(&manager.db, updated));
-                    }
-                    Err((err, updated)) => {
+                    .await
+                };
+                let updated = match res {
+                    Ok(u) => u,
+                    Err((err, u)) => {
                         if !matches!(err, CoreError::Paused) {
-                            warn!("DASH download {dl_id} ended with error: {err}");
+                            warn!("{kind} download {dl_id} ended with error: {err}");
                         }
-                        let _ = manager.db.update_download(&updated);
-                        manager.publish_existing_snapshot(record_to_snapshot(&manager.db, updated));
+                        u
                     }
-                }
+                };
+                let _ = manager.db.update_download(&updated);
+                manager.publish_existing_snapshot(record_to_snapshot(&manager.db, updated));
                 manager.finish_task(&dl_id);
                 let _ = manager.tick_scheduler();
                 return;
@@ -708,39 +687,7 @@ impl DownloadManager {
             })
             .await;
 
-            match res {
-                Ok(Ok(report)) => {
-                    record.actual_sha256 = Some(report.sha256.clone());
-                    if !report.size_ok {
-                        record.verification_status = VerificationStatus::Failed;
-                        record.error_message = Some(format!(
-                            "size mismatch: expected {:?} bytes, got {} bytes",
-                            record.total_bytes, report.file_size
-                        ));
-                    } else if !report.segments_ok {
-                        record.verification_status = VerificationStatus::Failed;
-                        record.error_message = Some("segment integrity check failed".to_string());
-                    } else if report.checksum_ok == Some(false) {
-                        record.verification_status = VerificationStatus::Failed;
-                        record.error_message = Some(format!(
-                            "SHA-256 mismatch (got {})",
-                            &report.sha256[..report.sha256.len().min(16)]
-                        ));
-                    } else if report.checksum_ok == Some(true) {
-                        record.verification_status = VerificationStatus::ChecksumVerified;
-                    } else {
-                        record.verification_status = VerificationStatus::Verified;
-                    }
-                }
-                Ok(Err(e)) => {
-                    record.verification_status = VerificationStatus::Failed;
-                    record.error_message = Some(format!("verification error: {e}"));
-                }
-                Err(e) => {
-                    record.verification_status = VerificationStatus::Failed;
-                    record.error_message = Some(format!("verification task failed: {e}"));
-                }
-            }
+            apply_verification_report(&mut record, res);
 
             let _ = mgr.db.update_download(&record);
             mgr.publish_snapshot(record_to_snapshot(&mgr.db, record));
@@ -782,13 +729,7 @@ impl DownloadManager {
         {
             let mut map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
             map.remove(id);
-            let arc_list: Vec<Arc<DownloadSnapshot>> = map.values().cloned().collect();
-            let _ = self.snapshots_arc_tx.send(arc_list.clone());
-            if self.snapshots_tx.receiver_count() > 0 {
-                let list: Vec<DownloadSnapshot> =
-                    arc_list.iter().map(|s| (**s).clone()).collect();
-                let _ = self.snapshots_tx.send(list);
-            }
+            self.broadcast_map(&map);
         }
         Ok(())
     }
@@ -799,13 +740,7 @@ impl DownloadManager {
         {
             let mut map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
             map.retain(|_, s| s.status != DownloadStatus::Completed);
-            let arc_list: Vec<Arc<DownloadSnapshot>> = map.values().cloned().collect();
-            let _ = self.snapshots_arc_tx.send(arc_list.clone());
-            if self.snapshots_tx.receiver_count() > 0 {
-                let list: Vec<DownloadSnapshot> =
-                    arc_list.iter().map(|s| (**s).clone()).collect();
-                let _ = self.snapshots_tx.send(list);
-            }
+            self.broadcast_map(&map);
         }
         Ok(removed)
     }
@@ -992,62 +927,31 @@ impl DownloadManager {
         map.values().map(|s| (**s).clone()).collect()
     }
 
-    fn publish_snapshot(&self, snap: DownloadSnapshot) {
-        let arc_snap = Arc::new(snap);
-        let arc_list = {
-            let mut map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
-            map.insert(arc_snap.id.clone(), arc_snap);
-            map.values().cloned().collect::<Vec<_>>()
-        };
+    fn broadcast_map(&self, map: &HashMap<String, Arc<DownloadSnapshot>>) {
+        let arc_list: Vec<Arc<DownloadSnapshot>> = map.values().cloned().collect();
         let _ = self.snapshots_arc_tx.send(arc_list.clone());
         if self.snapshots_tx.receiver_count() > 0 {
             let list = arc_list.iter().map(|s| (**s).clone()).collect();
             let _ = self.snapshots_tx.send(list);
         }
+    }
+
+    fn publish_snapshot(&self, snap: DownloadSnapshot) {
+        let arc_snap = Arc::new(snap);
+        let mut map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
+        map.insert(arc_snap.id.clone(), arc_snap);
+        self.broadcast_map(&map);
     }
 
     /// Update an existing snapshot without resurrecting a download deleted while a task was exiting.
     fn publish_existing_snapshot(&self, snap: DownloadSnapshot) {
         let arc_snap = Arc::new(snap);
-        let arc_list = {
-            let mut map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
-            if !map.contains_key(&arc_snap.id) {
-                return;
-            }
-            map.insert(arc_snap.id.clone(), arc_snap);
-            map.values().cloned().collect::<Vec<_>>()
-        };
-        let _ = self.snapshots_arc_tx.send(arc_list.clone());
-        if self.snapshots_tx.receiver_count() > 0 {
-            let list = arc_list.iter().map(|s| (**s).clone()).collect();
-            let _ = self.snapshots_tx.send(list);
+        let mut map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
+        if !map.contains_key(&arc_snap.id) {
+            return;
         }
-    }
-}
-
-fn resolve_unique_filename(save_dir: &std::path::Path, filename: &str) -> String {
-    let candidate = save_dir.join(filename);
-    let candidate_part = save_dir.join(format!("{filename}.mdpart"));
-    if !candidate.exists() && !candidate_part.exists() {
-        return filename.to_string();
-    }
-    let path = std::path::Path::new(filename);
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(filename);
-    let ext = path.extension().and_then(|e| e.to_str());
-
-    for n in 1..1000u32 {
-        let alt = match ext {
-            Some(e) => format!("{stem} ({n}).{e}"),
-            None => format!("{stem} ({n})"),
-        };
-        if !save_dir.join(&alt).exists() && !save_dir.join(format!("{alt}.mdpart")).exists() {
-            return alt;
-        }
-    }
-    let short_id = &Uuid::new_v4().simple().to_string()[..8];
-    match ext {
-        Some(e) => format!("{stem}-{short_id}.{e}"),
-        None => format!("{stem}-{short_id}"),
+        map.insert(arc_snap.id.clone(), arc_snap);
+        self.broadcast_map(&map);
     }
 }
 

@@ -288,3 +288,45 @@ pub fn verify_downloaded_file(
         checksum_ok,
     })
 }
+
+/// Apply the outcome of a verification task onto a `DownloadRecord`.
+pub(crate) fn apply_verification_report(
+    record: &mut crate::models::DownloadRecord,
+    res: std::result::Result<Result<VerificationReport>, tokio::task::JoinError>,
+) {
+    use crate::models::VerificationStatus;
+    match res {
+        Ok(Ok(report)) => {
+            record.actual_sha256 = Some(report.sha256.clone());
+            if !report.size_ok {
+                record.verification_status = VerificationStatus::Failed;
+                record.error_message = Some(format!(
+                    "size mismatch: expected {:?} bytes, got {} bytes",
+                    record.total_bytes, report.file_size
+                ));
+            } else if !report.segments_ok {
+                record.verification_status = VerificationStatus::Failed;
+                record.error_message =
+                    Some("segment integrity check failed (gap or incomplete range)".to_string());
+            } else if report.checksum_ok == Some(false) {
+                record.verification_status = VerificationStatus::Failed;
+                record.error_message = Some(format!(
+                    "SHA-256 mismatch (got {})",
+                    &report.sha256[..report.sha256.len().min(16)]
+                ));
+            } else if report.checksum_ok == Some(true) {
+                record.verification_status = VerificationStatus::ChecksumVerified;
+            } else {
+                record.verification_status = VerificationStatus::Verified;
+            }
+        }
+        Ok(Err(e)) => {
+            record.verification_status = VerificationStatus::Failed;
+            record.error_message = Some(format!("verification error: {e}"));
+        }
+        Err(e) => {
+            record.verification_status = VerificationStatus::Failed;
+            record.error_message = Some(format!("verification task failed: {e}"));
+        }
+    }
+}

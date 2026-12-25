@@ -672,8 +672,10 @@ fn parse_content_disposition(headers: &reqwest::header::HeaderMap) -> Option<Str
 }
 
 pub fn resolve_unique_filename(save_dir: &std::path::Path, filename: &str) -> String {
-    let candidate = save_dir.join(filename);
-    if !candidate.exists() {
+    let available = |name: &str| {
+        !save_dir.join(name).exists() && !save_dir.join(format!("{name}.mdpart")).exists()
+    };
+    if available(filename) {
         return filename.to_string();
     }
     let path = std::path::Path::new(filename);
@@ -685,11 +687,15 @@ pub fn resolve_unique_filename(save_dir: &std::path::Path, filename: &str) -> St
             Some(e) => format!("{stem} ({n}).{e}"),
             None => format!("{stem} ({n})"),
         };
-        if !save_dir.join(&alt).exists() {
+        if available(&alt) {
             return alt;
         }
     }
-    filename.to_string()
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    match ext {
+        Some(e) => format!("{stem}-{short_id}.{e}"),
+        None => format!("{stem}-{short_id}"),
+    }
 }
 
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
@@ -1369,39 +1375,7 @@ where
         })
         .await;
 
-        match verify_res {
-            Ok(Ok(report)) => {
-                record.actual_sha256 = Some(report.sha256.clone());
-                if !report.size_ok {
-                    record.verification_status = crate::models::VerificationStatus::Failed;
-                    record.error_message = Some(format!(
-                        "size mismatch: expected {:?} bytes, got {} bytes",
-                        record.total_bytes, report.file_size
-                    ));
-                } else if !report.segments_ok {
-                    record.verification_status = crate::models::VerificationStatus::Failed;
-                    record.error_message = Some("segment integrity check failed (gap or incomplete range)".to_string());
-                } else if report.checksum_ok == Some(false) {
-                    record.verification_status = crate::models::VerificationStatus::Failed;
-                    record.error_message = Some(format!(
-                        "SHA-256 mismatch (got {})",
-                        &report.sha256[..report.sha256.len().min(16)]
-                    ));
-                } else if report.checksum_ok == Some(true) {
-                    record.verification_status = crate::models::VerificationStatus::ChecksumVerified;
-                } else {
-                    record.verification_status = crate::models::VerificationStatus::Verified;
-                }
-            }
-            Ok(Err(e)) => {
-                record.verification_status = crate::models::VerificationStatus::Failed;
-                record.error_message = Some(format!("verification error: {e}"));
-            }
-            Err(e) => {
-                record.verification_status = crate::models::VerificationStatus::Failed;
-                record.error_message = Some(format!("verification task failed: {e}"));
-            }
-        }
+        crate::verify::apply_verification_report(&mut record, verify_res);
 
         if record.verification_status == crate::models::VerificationStatus::Failed {
             let msg = record
@@ -1441,7 +1415,7 @@ fn find_segment(shared: &SharedState, seg_id: i64) -> Option<Arc<LiveSegment>> {
     segs.iter().find(|s| s.id == seg_id).cloned()
 }
 
-fn emit_snapshot<F: Fn(DownloadSnapshot)>(
+pub(crate) fn emit_snapshot<F: Fn(DownloadSnapshot)>(
     on_snapshot: &F,
     record: &DownloadRecord,
     speed_bps: u64,
