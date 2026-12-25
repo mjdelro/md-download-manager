@@ -330,3 +330,28 @@ pub(crate) fn apply_verification_report(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipelined_hashes_match_known_vectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.bin");
+        // Multi-chunk (>2 MiB) payload to exercise the double-buffered reader thread.
+        let data = vec![b'A'; 2 * 1024 * 1024 + 123];
+        std::fs::write(&path, &data).unwrap();
+
+        let expected_sha256 = to_hex(&Sha256::digest(&data));
+        let expected_blake3 = blake3::hash(&data).to_hex().to_string();
+
+        let (sz, sha, b3) = compute_file_hashes(&path, Some(ChecksumKind::Blake3)).unwrap();
+        assert_eq!(sz, data.len() as u64);
+        assert_eq!(sha, expected_sha256);
+        assert_eq!(b3.as_deref(), Some(expected_blake3.as_str()));
+
+        let (_, _, crc) = compute_file_hashes(&path, Some(ChecksumKind::Crc32)).unwrap();
+        assert_eq!(crc.as_deref().map(str::len), Some(8));
+    }
+}

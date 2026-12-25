@@ -1000,6 +1000,22 @@ where
         max_initial.min(initial_pending.len())
     };
 
+    let worker_cancel_rx = cancel_rx.clone();
+    let launch = |seg: Arc<LiveSegment>, supports_range: bool, initial_resp: Option<reqwest::Response>| {
+        spawn_worker(
+            client.clone(),
+            record.url.clone(),
+            validator.clone(),
+            supports_range,
+            seg,
+            Arc::clone(&shared),
+            config.max_segment_retries,
+            worker_cancel_rx.clone(),
+            evt_tx.clone(),
+            initial_resp,
+        );
+    };
+
     for i in 0..spawn_now {
         if let Some(seg) = initial_pending.first().cloned() {
             initial_pending.remove(0);
@@ -1008,18 +1024,7 @@ where
             } else {
                 None
             };
-            spawn_worker(
-                client.clone(),
-                record.url.clone(),
-                validator.clone(),
-                record.supports_range,
-                seg,
-                Arc::clone(&shared),
-                config.max_segment_retries,
-                cancel_rx.clone(),
-                evt_tx.clone(),
-                pre_resp,
-            );
+            launch(seg, record.supports_range, pre_resp);
         }
     }
     drop(initial_probe_resp);
@@ -1063,18 +1068,7 @@ where
                             .unwrap_or(true);
                         if can_dispatch_retry && active < cap
                             && let Some(next) = queued_segments.pop() {
-                                spawn_worker(
-                                    client.clone(),
-                                    record.url.clone(),
-                                    validator.clone(),
-                                    record.supports_range,
-                                    next,
-                                    Arc::clone(&shared),
-                                    config.max_segment_retries,
-                                    cancel_rx.clone(),
-                                    evt_tx.clone(),
-                                    None,
-                                );
+                                launch(next, record.supports_range, None);
                                 continue;
                             }
                         if queued_segments.is_empty()
@@ -1084,18 +1078,7 @@ where
                             // Dynamic work-stealing: finish the slowest/largest active segment.
                             if let Some(stolen) = shared.steal_segment(min_split_size) {
                                 debug!("work-stole segment {} ({}..{:?})", stolen.id, stolen.start, stolen.end.load(Ordering::Relaxed));
-                                spawn_worker(
-                                    client.clone(),
-                                    record.url.clone(),
-                                    validator.clone(),
-                                    true,
-                                    stolen,
-                                    Arc::clone(&shared),
-                                    config.max_segment_retries,
-                                    cancel_rx.clone(),
-                                    evt_tx.clone(),
-                                    None,
-                                );
+                                launch(stolen, true, None);
                             }
                         }
                     }
@@ -1183,18 +1166,7 @@ where
                         if has_stall
                             && let Some(stolen) = shared.steal_segment(min_split_size) {
                                 debug!("stall-detector stole segment {} (min={} < 15% of median={})", stolen.id, speeds[0], median);
-                                spawn_worker(
-                                    client.clone(),
-                                    record.url.clone(),
-                                    validator.clone(),
-                                    true,
-                                    stolen,
-                                    Arc::clone(&shared),
-                                    config.max_segment_retries,
-                                    cancel_rx.clone(),
-                                    evt_tx.clone(),
-                                    None,
-                                );
+                                launch(stolen, true, None);
                                 continue;
                             }
                     }
@@ -1212,18 +1184,7 @@ where
                     && let Some(stolen) = shared.steal_segment(min_split_size) {
                         prev_ramp_bps = Some(sample_bps);
                         debug!("adaptive ramp-up: opening worker {} (baseline {:.0} B/s, active={})", stolen.id, sample_bps, active + 1);
-                        spawn_worker(
-                            client.clone(),
-                            record.url.clone(),
-                            validator.clone(),
-                            true,
-                            stolen,
-                            Arc::clone(&shared),
-                            config.max_segment_retries,
-                            cancel_rx.clone(),
-                            evt_tx.clone(),
-                            None,
-                        );
+                        launch(stolen, true, None);
                     }
             }
             _ = snap_tick.tick() => {
@@ -1276,18 +1237,7 @@ where
                     let Some(next) = queued_segments.pop() else {
                         break;
                     };
-                    spawn_worker(
-                        client.clone(),
-                        record.url.clone(),
-                        validator.clone(),
-                        record.supports_range,
-                        next,
-                        Arc::clone(&shared),
-                        config.max_segment_retries,
-                        cancel_rx.clone(),
-                        evt_tx.clone(),
-                        None,
-                    );
+                    launch(next, record.supports_range, None);
                 }
             }
         }
@@ -1668,15 +1618,7 @@ async fn download_segment(
                     let cur = buf_start + write_buf.len() as u64;
                     let cur_end = segment.end.load(Ordering::Acquire);
                     if cur_end != u64::MAX && cur >= cur_end {
-                        let flushed = write_buf.len() as u64;
-                        if flushed > 0 {
-                            shared.limiter.consume(flushed).await;
-                            shared.per_download_limiter.consume(flushed).await;
-                            let dropped = flush_buf(&mut write_buf, buf_start)?;
-                            if dropped > 0 {
-                                subtract_bytes_written(&shared.bytes_written_total, dropped);
-                            }
-                        }
+                        let _ = flush_limited(shared, &mut write_buf, buf_start, &flush_buf).await?;
                         return Ok(());
                     }
 
@@ -1712,13 +1654,8 @@ async fn download_segment(
                             BASE_WRITE_BUF
                         };
                         if write_buf.len() >= target_buf {
-                            let flushed = write_buf.len() as u64;
-                            shared.limiter.consume(flushed).await;
-                            shared.per_download_limiter.consume(flushed).await;
-                            let dropped = flush_buf(&mut write_buf, buf_start)?;
-                            if dropped > 0 {
-                                subtract_bytes_written(&shared.bytes_written_total, dropped);
-                            }
+                            let dropped =
+                                flush_limited(shared, &mut write_buf, buf_start, &flush_buf).await?;
                             buf_start = new_buf_end.saturating_sub(dropped);
                         }
 
@@ -1733,30 +1670,14 @@ async fn download_segment(
 
                     let new_cur = buf_start + write_buf.len() as u64;
                     if cur_end != u64::MAX && new_cur >= cur_end {
-                        let flushed = write_buf.len() as u64;
-                        if flushed > 0 {
-                            shared.limiter.consume(flushed).await;
-                            shared.per_download_limiter.consume(flushed).await;
-                            let dropped = flush_buf(&mut write_buf, buf_start)?;
-                            if dropped > 0 {
-                                subtract_bytes_written(&shared.bytes_written_total, dropped);
-                            }
-                        }
+                        let _ = flush_limited(shared, &mut write_buf, buf_start, &flush_buf).await?;
                         return Ok(());
                     }
                 }
             }
         }
 
-        if !write_buf.is_empty() {
-            let flushed = write_buf.len() as u64;
-            shared.limiter.consume(flushed).await;
-            shared.per_download_limiter.consume(flushed).await;
-            let dropped = flush_buf(&mut write_buf, buf_start)?;
-            if dropped > 0 {
-                subtract_bytes_written(&shared.bytes_written_total, dropped);
-            }
-        }
+        let _ = flush_limited(shared, &mut write_buf, buf_start, &flush_buf).await?;
 
         if let Some(err_msg) = stream_err {
             attempt += 1;
@@ -1790,6 +1711,25 @@ async fn download_segment(
         }
         backoff_sleep(attempt, cancel_rx).await?;
     }
+}
+
+async fn flush_limited(
+    shared: &SharedState,
+    write_buf: &mut Vec<u8>,
+    buf_start: u64,
+    flush_buf: &impl Fn(&mut Vec<u8>, u64) -> std::io::Result<u64>,
+) -> std::io::Result<u64> {
+    let flushed = write_buf.len() as u64;
+    if flushed == 0 {
+        return Ok(0);
+    }
+    shared.limiter.consume(flushed).await;
+    shared.per_download_limiter.consume(flushed).await;
+    let dropped = flush_buf(write_buf, buf_start)?;
+    if dropped > 0 {
+        subtract_bytes_written(&shared.bytes_written_total, dropped);
+    }
+    Ok(dropped)
 }
 
 fn subtract_bytes_written(counter: &AtomicU64, amount: u64) {

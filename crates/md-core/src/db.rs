@@ -748,3 +748,68 @@ fn parse_dt(s: &str) -> DateTime<Utc> {
         .map(|d| d.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip_and_batch_segments() {
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(db.get_setting("proxy_url").unwrap(), None);
+        db.set_setting("proxy_url", "http://127.0.0.1:8080").unwrap();
+        db.set_setting("speed_limit_bps", "1048576").unwrap();
+        db.set_setting("proxy_url", "socks5://127.0.0.1:1080").unwrap();
+
+        assert_eq!(
+            db.get_setting("proxy_url").unwrap().as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
+        let all = db.load_all_settings().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all.get("speed_limit_bps").map(String::as_str), Some("1048576"));
+
+        let now = Utc::now();
+        let dl = DownloadRecord {
+            id: "dl-1".to_string(),
+            url: "https://example.com/a.bin".to_string(),
+            host: "example.com".to_string(),
+            filename: "a.bin".to_string(),
+            save_dir: PathBuf::from("/tmp"),
+            category: Category::General,
+            queue_id: DEFAULT_QUEUE_ID.to_string(),
+            status: DownloadStatus::Downloading,
+            total_bytes: Some(1000),
+            downloaded_bytes: 0,
+            supports_range: true,
+            etag: None,
+            last_modified: None,
+            max_connections: 4,
+            speed_limit_bps: None,
+            expected_sha256: None,
+            actual_sha256: None,
+            verification_status: VerificationStatus::None,
+            referer: None,
+            cookie: None,
+            user_agent: None,
+            mirror_urls: Vec::new(),
+            error_message: None,
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_download(&dl).unwrap();
+        let segs = vec![SegmentRecord {
+            id: 1,
+            download_id: "dl-1".to_string(),
+            start_byte: 0,
+            cursor_byte: 500,
+            end_byte: Some(1000),
+            state: SegmentState::Active,
+        }];
+        db.checkpoint_progress_and_segments("dl-1", 500, DownloadStatus::Downloading, &segs)
+            .unwrap();
+        let loaded = db.load_all_segments().unwrap();
+        assert_eq!(loaded.get("dl-1").unwrap()[0].cursor_byte, 500);
+        assert_eq!(db.get_download("dl-1").unwrap().unwrap().downloaded_bytes, 500);
+    }
+}

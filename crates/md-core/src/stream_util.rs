@@ -34,6 +34,17 @@ pub(crate) fn jitter_ms(base_ms: u64) -> u64 {
     nanos % (base_ms / 4).max(1)
 }
 
+pub(crate) async fn flush_and_sync_writer(mut out: std::io::BufWriter<std::fs::File>) {
+    let _ = tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let _ = out.flush();
+        if let Ok(inner) = out.into_inner() {
+            let _ = inner.sync_data();
+        }
+    })
+    .await;
+}
+
 pub(crate) async fn fetch_manifest_text(
     client: &Client,
     url: &str,

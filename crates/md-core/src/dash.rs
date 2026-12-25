@@ -20,8 +20,8 @@ use crate::models::{
 };
 use crate::speed::SpeedLimiter;
 use crate::stream_util::{
-    fetch_manifest_text, jitter_ms, read_resume_count, resume_path as dash_resume_path,
-    write_resume_count, SEGMENT_TIMEOUT,
+    fetch_manifest_text, flush_and_sync_writer, jitter_ms, read_resume_count,
+    resume_path as dash_resume_path, write_resume_count, SEGMENT_TIMEOUT,
 };
 
 const DASH_CONCURRENCY: usize = 12;
@@ -360,13 +360,7 @@ where
             in_flight.push(make_fetch(next_idx, url));
         }
     }
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = out.flush();
-        if let Ok(inner) = out.into_inner() {
-            let _ = inner.sync_data();
-        }
-    })
-    .await;
+    flush_and_sync_writer(out).await;
     let _ = std::fs::remove_file(&resume_path);
     Ok(())
 }
