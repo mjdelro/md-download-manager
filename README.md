@@ -69,25 +69,25 @@ Windows installers are currently **unsigned** while the project builds public ad
 ## Features
 
 - **Adaptive multi-connection HTTP/HTTPS engine (`md-core`)**
-  - Probes servers with `HEAD` (falling back to `GET Range: bytes=0-0`), captures `ETag`/`Last-Modified`, and enforces `If-Range` integrity checks.
-  - **Marginal-gain ramp-up** opens additional connections only while aggregate throughput improves (no blind static connection bursting).
-  - **Dynamic work-stealing** bisects the slowest/largest active segment to eliminate tail stalls.
-  - **Stall detector & timeouts:** 15s connect timeout, 20s per-chunk read timeout, and automatic work-stealing when a worker crawls below 15% of median active speed.
-  - **Per-host `429`/`503` backoff** persisted in SQLite with TTL.
-  - **Positional single-file writes** with 256 KiB per-worker write coalescing (no post-download merge step).
+  - Probes servers with `HEAD` (falling back to `GET Range: bytes=0-0`, then plain `GET` with zero-copy response handoff), captures `ETag`/`Last-Modified`, and enforces `If-Range` integrity checks.
+  - **Marginal-gain ramp-up** and **dynamic work-stealing** bisect the slowest/largest active segment to eliminate tail stalls.
+  - **Dedicated async disk writer** (`md-disk-writer`) performs positional single-file writes with 256 KiB–1 MiB write coalescing off Tokio worker threads (no post-download merge step).
+  - **Stall detector & timeouts:** 15s connect timeout, 20s per-chunk read timeout, jittered retries, and automatic work-stealing below 15% of median active speed.
+  - **Per-host `429`/`503` backoff** persisted in SQLite with TTL and cooldown recovery.
   - **HTTP/2 adaptive windowing** (2 MB initial stream window, 8 MB connection window).
-- **Hardware-accelerated SHA-256 verification**
-  - Automatic file size, segment contiguity, and streaming SHA-256 check on completion (`sha2-asm`).
-  - Optional expected SHA-256 check when adding a download (supports raw hex or `sha256:` prefix) and one-click **Copy Hash**.
-- **HLS (`.m3u8`) downloading**
-  - Resolves master playlists (highest bandwidth), downloads up to 8 non-DRM segments concurrently, and losslessly remuxes to `.mp4` with `ffmpeg` when available (otherwise saves `.ts`).
-- **Auto-categorization & single-queue workflow**
-  - Automatically organizes files into `Compressed`, `Documents`, `Music`, `Programs`, `Video`, and root (`General`) folders.
-  - Search bar, column sorting (`Name`, `Type`, `Date Added`), **Clear Done** (keeps files on disk), **Batch** link import (supports numeric ranges like `file[01-10].zip`), **Refresh URL**, and **Redownload** with Overwrite/Rename protection.
+- **Pipelined multi-format verification**
+  - Double-buffered reader thread overlaps file I/O with streaming checksum hashing (`SHA-256` with `sha2-asm`, plus optional `BLAKE3`, `SHA-1`, `MD5`, and table-driven `CRC32`).
+  - Automatic size & segment contiguity check on completion, with one-click **Copy Hash**.
+- **Resumable HLS (`.m3u8`) & DASH (`.mpd`) downloading**
+  - Resolves master/MPD manifests (highest bandwidth), supports HLS `#EXT-X-BYTERANGE` playlists, and downloads up to 12 non-DRM segments concurrently with an out-of-order reorder buffer.
+  - Atomic, URL-guarded `.resume` sidecars enable lossless pause/resume; losslessly remuxes to `.mp4` with `ffmpeg` when available.
+- **Auto-categorization & queue workflow**
+  - Organizes files into `Compressed`, `Documents`, `Music`, `Programs`, `Video`, and `General` folders.
+  - Search, column sorting (`Name`, `Type`, `Date Added`), **Clear Done** (keeps files on disk), **Batch** import (`file[01-10].zip`), **Refresh URL**, and **Redownload** with Overwrite/Rename protection.
 - **Native GPU-accelerated UI (`md-gui`, Slint)**
-  - Dark theme, live proportional segment map, hover-only row actions, double-click to open file, right-click context menu, global speed limiter, clipboard URL auto-fill, OS notifications, and cross-platform system tray (`ksni` on Linux, `tray-icon` on Windows & macOS) with keep-in-tray on close.
-- **Shared Chrome & Firefox extension (`extension/`)**
-  - Intercepts attachment links, direct media navigations (`.mp3`, `.wav`, `.mp4`, etc.), and downloadable clicks **before** the browser download manager sees them (using `webRequestBlocking` in Firefox) with an in-page confirmation banner.
+  - Dark theme, live proportional segment map, hover-only row actions, double-click to open file, right-click context menu, persisted global speed limiter & save folder, clipboard URL auto-fill, OS notifications, and cross-platform system tray (`ksni` on Linux, `tray-icon` on Windows & macOS) with keep-in-tray on close.
+- **Shared Chrome & Firefox extension (`extension/` v0.2.8)**
+  - Intercepts attachment links, direct media navigations, and downloadable clicks **before** the browser download manager sees them (`webRequestBlocking` in Firefox) with an in-page confirmation banner and duplicate prompt.
   - Floating **`↓ Download`** overlay button on `<video>` and `<audio>` elements.
 
 ---
@@ -120,7 +120,7 @@ For development, you can also open `about:debugging#/runtime/this-firefox` → *
 
 ## Build from Source
 
-Requires Rust 1.85+ (edition 2024).
+Requires Rust 1.92+ (edition 2024).
 
 ```bash
 git clone https://github.com/mjdelro/md-download-manager.git
@@ -150,7 +150,7 @@ Pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/
 
 ```text
 crates/
-  md-core/    Adaptive HTTP engine, HLS downloader, SQLite store, verifier, loopback API
+  md-core/    Adaptive HTTP engine, HLS/DASH downloaders, SQLite store, verifier, loopback API
   md-gui/     Native Slint desktop app, tray icon, OS notifications, file manager integration
 extension/    Shared Chrome & Firefox Manifest V3 extension
 packaging/    Linux AppImage, macOS DMG, and Windows WiX v4 MSI scripts
