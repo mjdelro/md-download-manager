@@ -9,8 +9,6 @@ const connInput = document.getElementById("conn-input");
 const formMsg = document.getElementById("form-msg");
 const autoInterceptEl = document.getElementById("auto-intercept");
 const showOverlayEl = document.getElementById("show-overlay");
-const sniffedSectionEl = document.getElementById("sniffed-section");
-const sniffedListEl = document.getElementById("sniffed-list");
 const downloadsListEl = document.getElementById("downloads-list");
 
 let pollTimer = null;
@@ -57,71 +55,7 @@ function setEmptyMessage(container, text) {
   container.appendChild(div);
 }
 
-async function refreshSniffed() {
-  try {
-    const tabs = await api.tabs.query({ active: true, currentWindow: true });
-    const tabId = tabs?.[0]?.id;
-    if (typeof tabId !== "number") return;
-    const resp = await api.runtime.sendMessage({ type: "md-dm-get-sniffed", tabId });
-    const items = resp?.items || [];
-    if (!items.length) {
-      sniffedSectionEl.style.display = "none";
-      return;
-    }
-    sniffedSectionEl.style.display = "block";
-    sniffedListEl.replaceChildren();
-    for (const item of items.slice(0, 8)) {
-      const card = document.createElement("div");
-      card.className = "dl-item";
-      const top = document.createElement("div");
-      top.className = "dl-top";
-
-      const name = document.createElement("div");
-      name.className = "dl-name";
-      name.textContent = item.filename || item.url;
-      name.title = item.url;
-
-      const btn = document.createElement("button");
-      btn.className = "mini-btn";
-      btn.textContent = "↓";
-      btn.title = "Send to MD Download Manager";
-      btn.addEventListener("click", async () => {
-        btn.textContent = "…";
-        try {
-          const r = await api.runtime.sendMessage({
-            type: "md-dm-add",
-            url: item.url,
-            filename: item.filename
-          });
-          btn.textContent = r?.ok ? "✓" : "!";
-        } catch {
-          btn.textContent = "!";
-        }
-        refresh();
-      });
-
-      top.appendChild(name);
-      top.appendChild(btn);
-
-      const meta = document.createElement("div");
-      meta.className = "dl-meta";
-      meta.textContent = `${(item.kind || "file").toUpperCase()} • ${item.url}`;
-      meta.style.overflow = "hidden";
-      meta.style.textOverflow = "ellipsis";
-      meta.style.whiteSpace = "nowrap";
-
-      card.appendChild(top);
-      card.appendChild(meta);
-      sniffedListEl.appendChild(card);
-    }
-  } catch {
-    sniffedSectionEl.style.display = "none";
-  }
-}
-
 async function refresh() {
-  refreshSniffed();
-
   try {
     const ping = await fetchJson("/ping");
     statusEl.textContent = `Connected • v${ping.version}`;

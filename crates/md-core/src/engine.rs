@@ -145,7 +145,6 @@ struct SharedState {
     writer_join: Mutex<Option<std::thread::JoinHandle<()>>>,
     effective_host_cap: AtomicU64,
     limiter: SpeedLimiter,
-    per_download_limiter: SpeedLimiter,
     req_headers: RequestHeaders,
     file: Arc<File>,
 }
@@ -949,7 +948,6 @@ where
                 return Err((CoreError::Io(err), record, existing_segments));
             }
         };
-    let per_download_limiter = SpeedLimiter::new(record.speed_limit_bps.unwrap_or(0));
     let shared = Arc::new(SharedState {
         segments: Mutex::new(initial_segments.clone()),
         next_seg_id: AtomicU64::new(max_id + 1),
@@ -962,7 +960,6 @@ where
         writer_join: Mutex::new(Some(writer_join)),
         effective_host_cap: AtomicU64::new(effective_cap as u64),
         limiter,
-        per_download_limiter,
         req_headers,
         file: file_arc,
     });
@@ -1707,7 +1704,6 @@ async fn flush_limited(
         return Ok(0);
     }
     shared.limiter.consume(flushed).await;
-    shared.per_download_limiter.consume(flushed).await;
 
     let cur_end = segment.end.load(Ordering::Acquire);
     let dropped = if cur_end != u64::MAX {

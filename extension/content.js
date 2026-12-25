@@ -6,8 +6,6 @@
   let overlayEnabled = true;
   let autoInterceptEnabled = true;
   let desktopOnline = false;
-  let cachedStreams = []; // sorted highest quality first from background webRequest sniffer
-  let lastStreamsFetchMs = 0;
   let toastTimer = null;
   let toastEl = null;
   let promptTimer = null;
@@ -196,11 +194,6 @@
     return { score, qualityLabel };
   }
 
-  function isActiveVideo(el) {
-    if (el.tagName !== "VIDEO") return false;
-    return !el.paused || el.readyState >= 2 || el.videoWidth > 0;
-  }
-
   function resolveMediaCandidate(el) {
     const candidates = [];
 
@@ -236,25 +229,7 @@
       return candidates[0];
     }
 
-    // Fallback for blob: / MSE playing videos: pick the highest-ranked network-sniffed stream.
-    if (isActiveVideo(el) && cachedStreams.length > 0) {
-      const top = cachedStreams[0];
-      if (top && isHttpUrl(top.url)) {
-        return {
-          url: top.url,
-          score: top.score || 0,
-          qualityLabel: top.qualityLabel || (top.kind === "hls" ? "HLS" : top.kind === "dash" ? "DASH" : ""),
-          kind: top.kind || "video",
-          referer: top.referer
-        };
-      }
-    }
-
     return null;
-  }
-
-  function resolveMediaUrl(el) {
-    return resolveMediaCandidate(el)?.url || null;
   }
 
   function inferFilename(url) {
@@ -373,82 +348,30 @@
     positionButton(el, btn);
   }
 
-  async function refreshStreams(force = false) {
-    const now = Date.now();
-    if (!force && now - lastStreamsFetchMs < 1500) return;
-    lastStreamsFetchMs = now;
-    try {
-      const resp = await api.runtime.sendMessage({ type: "md-dm-get-streams" });
-      if (resp?.ok && Array.isArray(resp.streams)) {
-        cachedStreams = resp.streams;
-      }
-    } catch {
-      // ignore
-    }
-  }
-
   const DOWNLOADABLE_EXT_RE =
     /\.(mp4|mkv|webm|mov|avi|m4v|ts|m3u8|wav|mp3|flac|ogg|opus|aac|m4a|zip|rar|7z|tar|gz|bz2|xz|zst|iso|img|pdf|epub|exe|msi|dmg|pkg|deb|rpm|appimage)(\?|#|$)/i;
-  let lastReportedKey = "";
-
-  function reportSniffedMedia() {
-    const found = new Map();
-
-    for (const el of document.querySelectorAll("video, audio")) {
-      const url = resolveMediaUrl(el);
-      if (url && !found.has(url)) {
-        found.set(url, {
-          url,
-          filename: inferFilename(url) || url,
-          kind: el.tagName.toLowerCase()
-        });
-      }
-    }
-
-    for (const a of document.querySelectorAll("a[href]")) {
-      const href = a.href;
-      if (isHttpUrl(href) && DOWNLOADABLE_EXT_RE.test(href) && !found.has(href)) {
-        const isHls = /\.m3u8(\?|#|$)/i.test(href);
-        found.set(href, {
-          url: href,
-          filename: inferFilename(href) || a.textContent.trim().slice(0, 60) || href,
-          kind: isHls ? "hls" : "file"
-        });
-      }
-    }
-
-    const items = Array.from(found.values()).slice(0, 30);
-    const key = items.map((i) => i.url).join("|");
-    if (key !== lastReportedKey) {
-      lastReportedKey = key;
-      api.runtime.sendMessage({ type: "md-dm-sniffed", items }).catch(() => {});
-    }
-  }
 
   function scanAll() {
     if (!overlayEnabled) {
       for (const { btn } of tracked.values()) {
         btn.classList.add("hidden");
       }
-    } else {
-      const mediaEls = document.querySelectorAll("video, audio");
-      for (const el of mediaEls) {
-        if (!tracked.has(el)) {
-          attachToMedia(el);
-        }
-      }
-
-      for (const [el, { btn }] of tracked.entries()) {
-        if (!el.isConnected) {
-          btn.remove();
-          tracked.delete(el);
-        } else {
-          positionButton(el, btn);
-        }
+      return;
+    }
+    const mediaEls = document.querySelectorAll("video, audio");
+    for (const el of mediaEls) {
+      if (!tracked.has(el)) {
+        attachToMedia(el);
       }
     }
-
-    reportSniffedMedia();
+    for (const [el, { btn }] of tracked.entries()) {
+      if (!el.isConnected) {
+        btn.remove();
+        tracked.delete(el);
+      } else {
+        positionButton(el, btn);
+      }
+    }
   }
 
   async function syncStatus() {
@@ -560,53 +483,21 @@
     });
 
     let scanScheduled = false;
-    let lastSniffMs = 0;
 
-    function scheduleScan(includeLinks = false) {
+    function scheduleScan() {
       if (scanScheduled) return;
       scanScheduled = true;
-      setTimeout(async () => {
+      setTimeout(() => {
         scanScheduled = false;
-        if (!overlayEnabled) {
-          for (const { btn } of tracked.values()) {
-            btn.classList.add("hidden");
-          }
-        } else {
-          const mediaEls = document.querySelectorAll("video, audio");
-          const hasUnresolvedVideo = Array.from(mediaEls).some(
-            (el) => el.tagName === "VIDEO" && !isHttpUrl(el.currentSrc) && !isHttpUrl(el.src)
-          );
-          if (hasUnresolvedVideo) {
-            await refreshStreams(includeLinks);
-          }
-          for (const el of mediaEls) {
-            if (!tracked.has(el)) {
-              attachToMedia(el);
-            }
-          }
-          for (const [el, { btn }] of tracked.entries()) {
-            if (!el.isConnected) {
-              btn.remove();
-              tracked.delete(el);
-            } else {
-              positionButton(el, btn);
-            }
-          }
-        }
-
-        const now = Date.now();
-        if (includeLinks || now - lastSniffMs >= 2000) {
-          lastSniffMs = now;
-          reportSniffedMedia();
-        }
+        scanAll();
       }, 200);
     }
 
     installClickInterceptor();
-    scheduleScan(true);
+    scheduleScan();
 
     const observer = new MutationObserver(() => {
-      scheduleScan(false);
+      scheduleScan();
     });
     observer.observe(document.documentElement, {
       childList: true,
@@ -615,28 +506,21 @@
       attributeFilter: ["src"]
     });
 
-    // React when a video starts playing or loads metadata (throttled to avoid bursts).
     for (const evt of ["play", "playing", "loadedmetadata"]) {
-      document.addEventListener(
-        evt,
-        () => {
-          refreshStreams(false).then(() => scheduleScan(false));
-        },
-        true
-      );
+      document.addEventListener(evt, scheduleScan, true);
     }
 
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) {
         syncStatus();
-        scheduleScan(true);
+        scheduleScan();
       }
     });
 
-    window.addEventListener("scroll", () => scheduleScan(false), { passive: true });
-    window.addEventListener("resize", () => scheduleScan(false), { passive: true });
+    window.addEventListener("scroll", scheduleScan, { passive: true });
+    window.addEventListener("resize", scheduleScan, { passive: true });
     setInterval(() => {
-      if (!document.hidden) scheduleScan(true);
+      if (!document.hidden) scheduleScan();
     }, 2500);
   }
 

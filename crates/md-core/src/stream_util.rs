@@ -33,7 +33,10 @@ pub(crate) fn read_resume_count(path: &Path, expected_url: &str) -> usize {
 }
 
 pub(crate) fn write_resume_count(path: &Path, url: &str, count: usize) {
-    let _ = std::fs::write(path, format!("{url}\n{count}"));
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    if std::fs::write(&tmp, format!("{url}\n{count}")).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
 }
 
 pub(crate) fn jitter_ms(base_ms: u64) -> u64 {

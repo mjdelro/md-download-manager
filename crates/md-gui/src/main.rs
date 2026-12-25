@@ -146,6 +146,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     };
     ui.set_input_save_dir(SharedString::from(default_save_dir.to_string_lossy().as_ref()));
+    if let Some(idx) = SPEED_PRESETS
+        .iter()
+        .position(|p| *p == mgr.speed_limit_bps())
+    {
+        ui.set_speed_limit_index(idx as i32);
+    }
     ui.set_open_on_boot(platform::is_autostart_enabled());
     ui.set_dark_mode(platform::is_system_dark_mode());
     ui.set_update_current_version(SharedString::from(CURRENT_VERSION));
@@ -1715,44 +1721,48 @@ fn apply_downloaded_update(path: &std::path::Path) {
     {
         use std::os::unix::fs::PermissionsExt;
 
-        let target = std::env::var("APPIMAGE")
+        let make_executable = |p: &std::path::Path| {
+            if let Ok(meta) = std::fs::metadata(p) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = std::fs::set_permissions(p, perms);
+            }
+        };
+
+        // Only replace in-place when actually running from an AppImage;
+        // never overwrite a locally-built ELF binary with a downloaded AppImage.
+        if let Some(target_path) = std::env::var("APPIMAGE")
             .ok()
             .filter(|s| !s.is_empty())
             .map(std::path::PathBuf::from)
-            .or_else(|| std::env::current_exe().ok());
-
-        if let Some(target_path) = target
-            && let Some(parent) = target_path.parent() {
-                let tmp = parent.join(format!(
-                    ".{}.update-tmp",
-                    target_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("md-download-manager")
-                ));
-                if std::fs::copy(path, &tmp).is_ok() {
-                    if let Ok(meta) = std::fs::metadata(&tmp) {
-                        let mut perms = meta.permissions();
-                        perms.set_mode(0o755);
-                        let _ = std::fs::set_permissions(&tmp, perms);
-                    }
-                    if std::fs::rename(&tmp, &target_path).is_ok() {
-                        // Wait briefly so this process exits and frees port 15151 before relaunching.
-                        let _ = std::process::Command::new("sh")
-                            .args(["-c", "sleep 1; exec \"$1\"", "_", &target_path.to_string_lossy()])
-                            .spawn();
-                        let _ = slint::quit_event_loop();
-                        return;
-                    }
-                    let _ = std::fs::remove_file(&tmp);
+            && let Some(parent) = target_path.parent()
+        {
+            let tmp = parent.join(format!(
+                ".{}.update-tmp",
+                target_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("md-download-manager")
+            ));
+            if std::fs::copy(path, &tmp).is_ok() {
+                make_executable(&tmp);
+                if std::fs::rename(&tmp, &target_path).is_ok() {
+                    // Wait briefly so this process exits and frees port 15151 before relaunching.
+                    let _ = std::process::Command::new("sh")
+                        .args(["-c", "sleep 1; exec \"$1\"", "_", &target_path.to_string_lossy()])
+                        .spawn();
+                    let _ = slint::quit_event_loop();
+                    return;
                 }
+                let _ = std::fs::remove_file(&tmp);
             }
+        }
         if path
             .extension()
             .and_then(|e| e.to_str())
-            .map(|s| s.eq_ignore_ascii_case("appimage"))
-            .unwrap_or(false)
+            .is_some_and(|s| s.eq_ignore_ascii_case("appimage"))
         {
+            make_executable(path);
             let _ = std::process::Command::new("sh")
                 .args(["-c", "sleep 1; exec \"$1\"", "_", &path.to_string_lossy()])
                 .spawn();

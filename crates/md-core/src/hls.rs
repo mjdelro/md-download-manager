@@ -144,7 +144,6 @@ where
         }
     };
 
-    let per_dl_limiter = SpeedLimiter::new(record.speed_limit_bps.unwrap_or(0));
     record.status = DownloadStatus::Downloading;
     record.downloaded_bytes = std::fs::metadata(&ts_path).map(|m| m.len()).unwrap_or(0);
     record.total_bytes = None;
@@ -211,7 +210,6 @@ where
         while let Some(ready) = reorder_buf.remove(&next_write_idx) {
             let len = ready.len() as u64;
             limiter.consume(len).await;
-            per_dl_limiter.consume(len).await;
             if let Err(err) = out_file.write_all(&ready) {
                 let _ = out_file.flush();
                 write_resume_count(&resume_path, &record.url, next_write_idx);

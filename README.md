@@ -5,12 +5,12 @@
 <h1 align="center">MD Download Manager</h1>
 
 <p align="center">
-  <strong>v0.3.1</strong> — A fast, lightweight native desktop download manager written in Rust and Slint.
+  <strong>v0.3.2</strong> — A fast, lightweight native desktop download manager written in Rust and Slint.
 </p>
 
 <p align="center">
-  <a href="https://github.com/mjdelro/md-download-manager/releases/tag/v0.3.1">
-    <img src="https://img.shields.io/badge/release-v0.3.1-6bb38a?style=for-the-badge" alt="Release v0.3.1" />
+  <a href="https://github.com/mjdelro/md-download-manager/releases/tag/v0.3.2">
+    <img src="https://img.shields.io/badge/release-v0.3.2-6bb38a?style=for-the-badge" alt="Release v0.3.2" />
   </a>
   <a href="https://github.com/mjdelro/md-download-manager/actions/workflows/release.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/mjdelro/md-download-manager/release.yml?style=for-the-badge&label=build" alt="Build Status" />
@@ -41,17 +41,17 @@
 
 | Platform | Package | Link |
 |---|---|---|
-| **Linux (x86_64)** | AppImage | [MDDownloadManager-0.3.1-x86_64.AppImage](https://github.com/mjdelro/md-download-manager/releases/download/v0.3.1/MDDownloadManager-0.3.1-x86_64.AppImage) |
-| **Windows (x64)** | MSI Installer | [MDDownloadManager-0.3.1-x64.msi](https://github.com/mjdelro/md-download-manager/releases/download/v0.3.1/MDDownloadManager-0.3.1-x64.msi) |
-| **macOS (Apple Silicon)** | DMG | [MDDownloadManager-0.3.1-arm64.dmg](https://github.com/mjdelro/md-download-manager/releases/download/v0.3.1/MDDownloadManager-0.3.1-arm64.dmg) |
-| **Firefox (Signed)** | Signed XPI | [md-download-manager-0.2.7-signed.xpi](https://github.com/mjdelro/md-download-manager/releases/latest/download/md-download-manager-0.2.7-signed.xpi) |
+| **Linux (x86_64)** | AppImage | [MDDownloadManager-0.3.2-x86_64.AppImage](https://github.com/mjdelro/md-download-manager/releases/download/v0.3.2/MDDownloadManager-0.3.2-x86_64.AppImage) |
+| **Windows (x64)** | MSI Installer | [MDDownloadManager-0.3.2-x64.msi](https://github.com/mjdelro/md-download-manager/releases/download/v0.3.2/MDDownloadManager-0.3.2-x64.msi) |
+| **macOS (Apple Silicon)** | DMG | [MDDownloadManager-0.3.2-arm64.dmg](https://github.com/mjdelro/md-download-manager/releases/download/v0.3.2/MDDownloadManager-0.3.2-arm64.dmg) |
+| **Firefox (Signed)** | Signed XPI | [md-download-manager-0.2.8-signed.xpi](https://github.com/mjdelro/md-download-manager/releases/latest/download/md-download-manager-0.2.8-signed.xpi) |
 
 Browse all versions on the [Releases page](https://github.com/mjdelro/md-download-manager/releases).
 
 > **Linux AppImage quick start:**
 > ```bash
-> chmod +x MDDownloadManager-0.3.1-x86_64.AppImage
-> ./MDDownloadManager-0.3.1-x86_64.AppImage
+> chmod +x MDDownloadManager-0.3.2-x86_64.AppImage
+> ./MDDownloadManager-0.3.2-x86_64.AppImage
 > ```
 
 ### Code Signing & Verification
@@ -89,7 +89,6 @@ Windows installers are currently **unsigned** while the project builds public ad
 - **Shared Chrome & Firefox extension (`extension/`)**
   - Intercepts attachment links, direct media navigations (`.mp3`, `.wav`, `.mp4`, etc.), and downloadable clicks **before** the browser download manager sees them (using `webRequestBlocking` in Firefox) with an in-page confirmation banner.
   - Floating **`↓ Download`** overlay button on `<video>` and `<audio>` elements.
-  - Built-in media sniffer listing downloadable files/streams on the active tab in the popup.
 
 ---
 
@@ -109,7 +108,7 @@ Windows installers are currently **unsigned** while the project builds public ad
 The desktop app exposes a loopback API on `http://127.0.0.1:15151`.
 
 ### Firefox (140+)
-Install permanently using the Mozilla-signed add-on from [Releases](https://github.com/mjdelro/md-download-manager/releases/latest/download/md-download-manager-0.2.7-signed.xpi) (open the downloaded `.xpi` in Firefox or drag it into `about:addons`).
+Install permanently using the Mozilla-signed add-on from [Releases](https://github.com/mjdelro/md-download-manager/releases/latest/download/md-download-manager-0.2.8-signed.xpi) (open the downloaded `.xpi` in Firefox or drag it into `about:addons`).
 
 For development, you can also open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** and select `extension/manifest.json`.
 
@@ -141,7 +140,7 @@ cargo build --release -p md-gui
 
 - **Linux AppImage:** `./packaging/linux/build-appimage.sh`
 - **macOS DMG (on macOS):** `./packaging/macos/build-dmg.sh`
-- **Windows MSI (on Windows with WiX v4):** `.\packaging\windows\build-msi.ps1 -Version 0.3.1`
+- **Windows MSI (on Windows with WiX v4):** `.\packaging\windows\build-msi.ps1 -Version 0.3.2`
 
 Pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds and publishes the Linux AppImage, macOS DMG, Windows MSI, and browser extension `.xpi` to GitHub Releases.
 

@@ -123,7 +123,6 @@ where
     let downloaded_bytes = Arc::new(AtomicU64::new(0));
     let base_record = Arc::new(record.clone());
     let snap_cb = Arc::new(on_snapshot);
-    let per_dl_limiter = SpeedLimiter::new(record.speed_limit_bps.unwrap_or(0));
 
     let has_audio = parsed.audio.is_some();
     let dl_res = if let Some(audio_track) = &parsed.audio {
@@ -133,7 +132,6 @@ where
             &video_track,
             &video_tmp,
             &limiter,
-            &per_dl_limiter,
             &cancel_rx,
             Arc::clone(&base_record),
             Arc::clone(&downloaded_bytes),
@@ -147,7 +145,6 @@ where
             audio_track,
             &audio_tmp,
             &limiter,
-            &per_dl_limiter,
             &cancel_rx,
             Arc::clone(&base_record),
             Arc::clone(&downloaded_bytes),
@@ -163,7 +160,6 @@ where
             &video_track,
             &video_tmp,
             &limiter,
-            &per_dl_limiter,
             &cancel_rx,
             Arc::clone(&base_record),
             Arc::clone(&downloaded_bytes),
@@ -245,7 +241,6 @@ async fn download_track<F>(
     track: &DashTrack,
     dest: &Path,
     limiter: &SpeedLimiter,
-    per_dl_limiter: &SpeedLimiter,
     cancel_rx: &watch::Receiver<bool>,
     base_record: Arc<DownloadRecord>,
     downloaded_bytes: Arc<AtomicU64>,
@@ -332,7 +327,6 @@ where
         while let Some(ready) = reorder_buf.remove(&next_write_idx) {
             let n = ready.len() as u64;
             limiter.consume(n).await;
-            per_dl_limiter.consume(n).await;
             if let Err(err) = out.write_all(&ready) {
                 let _ = out.flush();
                 write_resume_count(&resume_path, &base_record.url, next_write_idx);

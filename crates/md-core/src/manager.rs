@@ -228,16 +228,6 @@ impl DownloadManager {
         self.db.load_all_settings()
     }
 
-    pub fn set_download_speed_limit(&self, id: &str, limit_bps: Option<u64>) -> Result<()> {
-        let mut rec = self
-            .db
-            .get_download(id)?
-            .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
-        rec.speed_limit_bps = limit_bps.filter(|&v| v > 0);
-        self.db.update_download(&rec)?;
-        Ok(())
-    }
-
     pub fn set_speed_limit_bps(&self, limit_bps: Option<u64>) {
         let v = limit_bps.unwrap_or(0);
         self.limiter.set_limit_bps(v);
