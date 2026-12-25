@@ -5,12 +5,12 @@
 <h1 align="center">MD Download Manager</h1>
 
 <p align="center">
-  <strong>v0.3.0</strong> — A fast, lightweight native desktop download manager written in Rust and Slint.
+  <strong>v0.3.1</strong> — A fast, lightweight native desktop download manager written in Rust and Slint.
 </p>
 
 <p align="center">
-  <a href="https://github.com/mjdelro/md-download-manager/releases/tag/v0.3.0">
-    <img src="https://img.shields.io/badge/release-v0.3.0-6bb38a?style=for-the-badge" alt="Release v0.3.0" />
+  <a href="https://github.com/mjdelro/md-download-manager/releases/tag/v0.3.1">
+    <img src="https://img.shields.io/badge/release-v0.3.1-6bb38a?style=for-the-badge" alt="Release v0.3.1" />
   </a>
   <a href="https://github.com/mjdelro/md-download-manager/actions/workflows/release.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/mjdelro/md-download-manager/release.yml?style=for-the-badge&label=build" alt="Build Status" />
@@ -41,17 +41,17 @@
 
 | Platform | Package | Link |
 |---|---|---|
-| **Linux (x86_64)** | AppImage | [MDDownloadManager-0.3.0-x86_64.AppImage](https://github.com/mjdelro/md-download-manager/releases/download/v0.3.0/MDDownloadManager-0.3.0-x86_64.AppImage) |
-| **Windows (x64)** | MSI Installer | [MDDownloadManager-0.3.0-x64.msi](https://github.com/mjdelro/md-download-manager/releases/download/v0.3.0/MDDownloadManager-0.3.0-x64.msi) |
-| **macOS (Apple Silicon)** | DMG | [MDDownloadManager-0.3.0-arm64.dmg](https://github.com/mjdelro/md-download-manager/releases/download/v0.3.0/MDDownloadManager-0.3.0-arm64.dmg) |
+| **Linux (x86_64)** | AppImage | [MDDownloadManager-0.3.1-x86_64.AppImage](https://github.com/mjdelro/md-download-manager/releases/download/v0.3.1/MDDownloadManager-0.3.1-x86_64.AppImage) |
+| **Windows (x64)** | MSI Installer | [MDDownloadManager-0.3.1-x64.msi](https://github.com/mjdelro/md-download-manager/releases/download/v0.3.1/MDDownloadManager-0.3.1-x64.msi) |
+| **macOS (Apple Silicon)** | DMG | [MDDownloadManager-0.3.1-arm64.dmg](https://github.com/mjdelro/md-download-manager/releases/download/v0.3.1/MDDownloadManager-0.3.1-arm64.dmg) |
 | **Firefox (Signed)** | Signed XPI | [md-download-manager-0.2.7-signed.xpi](https://github.com/mjdelro/md-download-manager/releases/latest/download/md-download-manager-0.2.7-signed.xpi) |
 
 Browse all versions on the [Releases page](https://github.com/mjdelro/md-download-manager/releases).
 
 > **Linux AppImage quick start:**
 > ```bash
-> chmod +x MDDownloadManager-0.3.0-x86_64.AppImage
-> ./MDDownloadManager-0.3.0-x86_64.AppImage
+> chmod +x MDDownloadManager-0.3.1-x86_64.AppImage
+> ./MDDownloadManager-0.3.1-x86_64.AppImage
 > ```
 
 ### Code Signing & Verification
@@ -141,7 +141,7 @@ cargo build --release -p md-gui
 
 - **Linux AppImage:** `./packaging/linux/build-appimage.sh`
 - **macOS DMG (on macOS):** `./packaging/macos/build-dmg.sh`
-- **Windows MSI (on Windows with WiX v4):** `.\packaging\windows\build-msi.ps1 -Version 0.3.0`
+- **Windows MSI (on Windows with WiX v4):** `.\packaging\windows\build-msi.ps1 -Version 0.3.1`
 
 Pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds and publishes the Linux AppImage, macOS DMG, Windows MSI, and browser extension `.xpi` to GitHub Releases.
 
