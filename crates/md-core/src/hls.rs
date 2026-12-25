@@ -1,17 +1,42 @@
-use std::fs::File;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use reqwest::header::RANGE;
 use reqwest::Client;
 use tokio::sync::watch;
 use tracing::info;
 use url::Url;
 
 const SEGMENT_TIMEOUT: Duration = Duration::from_secs(25);
+const HLS_CONCURRENCY: usize = 12;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HlsSegment {
+    url: String,
+    /// Optional inclusive HTTP byte range `(start, end)` from `#EXT-X-BYTERANGE`.
+    byte_range: Option<(u64, u64)>,
+}
+
+fn hls_resume_path(ts_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.resume", ts_path.display()))
+}
+
+fn read_resume_count(path: &Path) -> usize {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+fn write_resume_count(path: &Path, count: usize) {
+    let _ = std::fs::write(path, count.to_string());
+}
 
 fn has_ffmpeg() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
@@ -106,6 +131,7 @@ where
         .unwrap_or("stream")
         .to_string();
     let ts_path = record.save_dir.join(format!("{stem}.ts"));
+    let resume_path = hls_resume_path(&ts_path);
     let final_path = if ffmpeg_ok {
         record.save_dir.join(format!("{stem}.mp4"))
     } else {
@@ -117,7 +143,19 @@ where
         .unwrap_or(&record.filename)
         .to_string();
 
-    let mut out_file = match File::create(&ts_path) {
+    let total_segs = segment_urls.len() as u64;
+    let resume_from = if ts_path.exists() && resume_path.exists() {
+        read_resume_count(&resume_path).min(segment_urls.len())
+    } else {
+        0
+    };
+
+    let out_file_raw = if resume_from > 0 {
+        OpenOptions::new().create(true).append(true).open(&ts_path)
+    } else {
+        File::create(&ts_path)
+    };
+    let mut out_file = match out_file_raw {
         Ok(f) => BufWriter::with_capacity(512 * 1024, f),
         Err(err) => {
             record.status = DownloadStatus::Failed;
@@ -126,9 +164,9 @@ where
         }
     };
 
-    let total_segs = segment_urls.len() as u64;
+    let per_dl_limiter = SpeedLimiter::new(record.speed_limit_bps.unwrap_or(0));
     record.status = DownloadStatus::Downloading;
-    record.downloaded_bytes = 0;
+    record.downloaded_bytes = std::fs::metadata(&ts_path).map(|m| m.len()).unwrap_or(0);
     record.total_bytes = None;
     record.error_message = None;
 
@@ -136,17 +174,30 @@ where
     let mut window_bytes: u64 = 0;
     let mut speed_bps: u64 = 0;
 
-    // Fetch up to 8 HLS segments concurrently while writing in exact playback order.
-    const HLS_CONCURRENCY: usize = 8;
-    let mut seg_stream = stream::iter(segment_urls.into_iter().enumerate().map(|(idx, seg_url)| {
+    // Fetch up to HLS_CONCURRENCY segments concurrently using FuturesUnordered + reorder buffer
+    // to eliminate head-of-line stalling while preserving exact playback order on disk.
+    let mut pending = segment_urls.into_iter().enumerate().skip(resume_from);
+    let mut in_flight = FuturesUnordered::new();
+    let mut reorder_buf: BTreeMap<usize, axum::body::Bytes> = BTreeMap::new();
+    let mut next_write_idx = resume_from;
+
+    let max_reorder_in_flight = HLS_CONCURRENCY * 2;
+    let make_fetch = |idx: usize, seg: HlsSegment| {
         let client = client.clone();
         let headers = req_headers.clone();
-        async move { (idx, fetch_segment_with_retry(&client, &seg_url, &headers, 3).await) }
-    }))
-    .buffered(HLS_CONCURRENCY);
+        async move { (idx, fetch_segment_with_retry(&client, &seg, &headers, 3).await) }
+    };
+    while in_flight.len() < HLS_CONCURRENCY {
+        let Some((idx, seg)) = pending.next() else {
+            break;
+        };
+        in_flight.push(make_fetch(idx, seg));
+    }
 
-    while let Some((idx, res)) = seg_stream.next().await {
+    while let Some((idx, res)) = in_flight.next().await {
         if *cancel_rx.borrow() {
+            let _ = out_file.flush();
+            write_resume_count(&resume_path, next_write_idx);
             record.status = DownloadStatus::Paused;
             emit_hls_snapshot(&on_snapshot, &record, 0, 0);
             return Err((CoreError::Paused, record));
@@ -155,8 +206,8 @@ where
         let bytes = match res {
             Ok(b) => b,
             Err(err) => {
-                drop(out_file);
-                let _ = std::fs::remove_file(&ts_path);
+                let _ = out_file.flush();
+                write_resume_count(&resume_path, next_write_idx);
                 record.status = DownloadStatus::Failed;
                 record.error_message = Some(format!("HLS segment {}/{}: {err}", idx + 1, total_segs));
                 emit_hls_snapshot(&on_snapshot, &record, 0, 0);
@@ -164,31 +215,49 @@ where
             }
         };
 
-        limiter.consume(bytes.len() as u64).await;
-        if let Err(err) = out_file.write_all(&bytes) {
-            record.status = DownloadStatus::Failed;
-            record.error_message = Some(err.to_string());
-            return Err((CoreError::Io(err), record));
+        reorder_buf.insert(idx, bytes);
+
+        // Drain contiguous completed segments in exact playback order.
+        while let Some(ready) = reorder_buf.remove(&next_write_idx) {
+            let len = ready.len() as u64;
+            limiter.consume(len).await;
+            per_dl_limiter.consume(len).await;
+            if let Err(err) = out_file.write_all(&ready) {
+                let _ = out_file.flush();
+                write_resume_count(&resume_path, next_write_idx);
+                record.status = DownloadStatus::Failed;
+                record.error_message = Some(err.to_string());
+                return Err((CoreError::Io(err), record));
+            }
+            record.downloaded_bytes += len;
+            window_bytes += len;
+            next_write_idx += 1;
+            if next_write_idx % 8 == 0 {
+                write_resume_count(&resume_path, next_write_idx);
+            }
+            let done_segs = next_write_idx as u64;
+            record.total_bytes = Some((record.downloaded_bytes / done_segs.max(1)) * total_segs);
+
+            if last_tick.elapsed() >= Duration::from_millis(180) || done_segs == total_segs {
+                let dt = last_tick.elapsed().as_secs_f64().max(0.01);
+                let sample_bps = (window_bytes as f64 / dt) as u64;
+                speed_bps = if speed_bps == 0 {
+                    sample_bps
+                } else {
+                    ((speed_bps as f64) * 0.70 + (sample_bps as f64) * 0.30) as u64
+                };
+                window_bytes = 0;
+                last_tick = Instant::now();
+                emit_hls_snapshot(&on_snapshot, &record, speed_bps, in_flight.len().max(1));
+            }
         }
 
-        let written = bytes.len() as u64;
-        record.downloaded_bytes += written;
-        window_bytes += written;
-
-        let done_segs = (idx as u64) + 1;
-        record.total_bytes = Some((record.downloaded_bytes / done_segs) * total_segs);
-
-        if last_tick.elapsed() >= Duration::from_millis(180) || done_segs == total_segs {
-            let dt = last_tick.elapsed().as_secs_f64().max(0.01);
-            let sample_bps = (window_bytes as f64 / dt) as u64;
-            speed_bps = if speed_bps == 0 {
-                sample_bps
-            } else {
-                ((speed_bps as f64) * 0.70 + (sample_bps as f64) * 0.30) as u64
+        // Refill worker pool while bounding reorder buffer RAM.
+        while in_flight.len() < HLS_CONCURRENCY && reorder_buf.len() < max_reorder_in_flight {
+            let Some((next_idx, seg)) = pending.next() else {
+                break;
             };
-            window_bytes = 0;
-            last_tick = Instant::now();
-            emit_hls_snapshot(&on_snapshot, &record, speed_bps, HLS_CONCURRENCY);
+            in_flight.push(make_fetch(next_idx, seg));
         }
     }
 
@@ -199,6 +268,7 @@ where
         }
     })
     .await;
+    let _ = std::fs::remove_file(&resume_path);
 
     // Optional lossless remux to .mp4 via ffmpeg when installed.
     if ffmpeg_ok && final_path != ts_path {
@@ -252,7 +322,7 @@ async fn resolve_media_playlist(
     url_str: &str,
     req_headers: &RequestHeaders,
     depth: u8,
-) -> Result<(String, Vec<String>)> {
+) -> Result<(String, Vec<HlsSegment>)> {
     if depth > 3 {
         return Err(CoreError::HttpStatus {
             status: 0,
@@ -306,12 +376,6 @@ async fn resolve_media_playlist(
         }
     }
 
-    if body.contains("#EXT-X-BYTERANGE") {
-        return Err(CoreError::InvalidConfig(
-            "HLS byte-range playlists (#EXT-X-BYTERANGE) are not yet supported.".to_string(),
-        ));
-    }
-
     let lines: Vec<&str> = body.lines().map(str::trim).collect();
 
     // Master playlist: select highest-BANDWIDTH variant.
@@ -341,13 +405,18 @@ async fn resolve_media_playlist(
         }
     }
 
-    // Media playlist: collect optional EXT-X-MAP init segment (fMP4 HLS) + all segment URIs.
+    // Media playlist: collect optional EXT-X-MAP init segment (fMP4 HLS) + all segment URIs
+    // (including #EXT-X-BYTERANGE:<length>[@<offset>] byte-range segments).
     let mut segments = Vec::new();
+    let mut pending_byterange: Option<(u64, Option<u64>)> = None;
+    let mut next_offset_by_url: HashMap<String, u64> = HashMap::new();
+
     for line in lines {
         if line.is_empty() {
             continue;
         }
         if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
+            let mut map_uri: Option<String> = None;
             if let Some(pos) = rest.find("URI=") {
                 let raw_uri = &rest[pos + 4..];
                 let uri = if let Some(stripped) = raw_uri.strip_prefix('"') {
@@ -356,36 +425,84 @@ async fn resolve_media_playlist(
                     raw_uri.split(',').next().unwrap_or("")
                 };
                 if !uri.is_empty()
-                    && let Ok(resolved) = base.join(uri) {
-                        segments.push(resolved.to_string());
-                    }
+                    && let Ok(resolved) = base.join(uri)
+                {
+                    map_uri = Some(resolved.to_string());
+                }
             }
+            let map_range = rest.find("BYTERANGE=").and_then(|pos| {
+                let raw = &rest[pos + 10..];
+                let val = if let Some(stripped) = raw.strip_prefix('"') {
+                    stripped.split('"').next().unwrap_or("")
+                } else {
+                    raw.split(',').next().unwrap_or("")
+                };
+                parse_byterange_spec(val).and_then(|(len, off)| {
+                    let start = off.unwrap_or(0);
+                    len.checked_sub(1).map(|l| (start, start.saturating_add(l)))
+                })
+            });
+            if let Some(url) = map_uri {
+                segments.push(HlsSegment {
+                    url,
+                    byte_range: map_range,
+                });
+            }
+            continue;
+        }
+        if let Some(spec) = line.strip_prefix("#EXT-X-BYTERANGE:") {
+            pending_byterange = parse_byterange_spec(spec);
             continue;
         }
         if line.starts_with('#') {
             continue;
         }
         if let Ok(resolved) = base.join(line) {
-            segments.push(resolved.to_string());
+            let url = resolved.to_string();
+            let byte_range = pending_byterange.take().and_then(|(len, explicit_off)| {
+                let start = explicit_off
+                    .or_else(|| next_offset_by_url.get(&url).copied())
+                    .unwrap_or(0);
+                let end = start.checked_add(len.checked_sub(1)?)?;
+                next_offset_by_url.insert(url.clone(), end.saturating_add(1));
+                Some((start, end))
+            });
+            segments.push(HlsSegment { url, byte_range });
         }
     }
     Ok((url_str.to_string(), segments))
 }
 
+fn parse_byterange_spec(spec: &str) -> Option<(u64, Option<u64>)> {
+    let trimmed = spec.trim();
+    if let Some((len_s, off_s)) = trimmed.split_once('@') {
+        let len = len_s.trim().parse::<u64>().ok()?;
+        let off = off_s.trim().parse::<u64>().ok()?;
+        Some((len, Some(off)))
+    } else {
+        let len = trimmed.parse::<u64>().ok()?;
+        Some((len, None))
+    }
+}
+
 async fn fetch_segment_with_retry(
     client: &Client,
-    url: &str,
+    seg: &HlsSegment,
     req_headers: &RequestHeaders,
     max_retries: u32,
 ) -> Result<axum::body::Bytes> {
     let mut attempt = 0;
     loop {
         let fut = async {
-            let resp = apply_request_headers(client.get(url), req_headers)
+            let mut req = apply_request_headers(client.get(&seg.url), req_headers);
+            if let Some((start, end)) = seg.byte_range {
+                req = req.header(RANGE, format!("bytes={start}-{end}"));
+            }
+            let resp = req
                 .send()
                 .await
                 .map_err(|e| (None, CoreError::Http(e)))?;
-            if resp.status().is_success() {
+            if resp.status().is_success() || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
                 let bytes = resp
                     .bytes()
                     .await
@@ -478,4 +595,16 @@ fn emit_hls_snapshot<F: Fn(DownloadSnapshot)>(
         created_at: record.created_at,
         segments: Vec::new(),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_byterange_handles_explicit_and_implicit_offset() {
+        assert_eq!(parse_byterange_spec("1024@512"), Some((1024, Some(512))));
+        assert_eq!(parse_byterange_spec("2048"), Some((2048, None)));
+        assert_eq!(parse_byterange_spec("invalid"), None);
+    }
 }

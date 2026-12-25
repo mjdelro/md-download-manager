@@ -179,25 +179,46 @@ pub fn compute_file_sha256(path: &Path) -> Result<(u64, String)> {
     Ok((size, to_hex(&hasher.finalize())))
 }
 
-/// Stream a file once and compute SHA-256 plus optionally BLAKE3, SHA-1, MD5, or CRC32.
+/// Stream a file once using a pipelined reader thread (double-buffered 1 MiB chunks)
+/// to overlap disk I/O with SHA-256 plus optional BLAKE3, SHA-1, MD5, or CRC32 hashing.
 pub fn compute_file_hashes(path: &Path, extra: Option<ChecksumKind>) -> Result<(u64, String, Option<String>)> {
     let file = File::open(path)?;
     let size = file.metadata()?.len();
-    let mut reader = BufReader::with_capacity(1024 * 1024, file);
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(2);
+    let reader_handle = std::thread::Builder::new()
+        .name("md-hash-reader".to_string())
+        .spawn(move || {
+            let mut reader = BufReader::with_capacity(1024 * 1024, file);
+            loop {
+                let mut buf = vec![0u8; 1024 * 1024];
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        if tx.send(Ok(buf)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        })
+        .ok();
+
     let mut sha256 = Sha256::new();
     let mut blake3_h = (extra == Some(ChecksumKind::Blake3)).then(blake3::Hasher::new);
     let mut sha1 = (extra == Some(ChecksumKind::Sha1)).then(Sha1::new);
     let mut md5 = (extra == Some(ChecksumKind::Md5)).then(Md5::new);
     let mut crc: u32 = 0xFFFF_FFFF;
     let do_crc = extra == Some(ChecksumKind::Crc32);
-    let mut buf = vec![0u8; 1024 * 1024];
 
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        let slice = &buf[..n];
+    while let Ok(chunk_res) = rx.recv() {
+        let chunk = chunk_res?;
+        let slice = chunk.as_slice();
         sha256.update(slice);
         if let Some(ref mut h) = blake3_h {
             h.update(slice);
@@ -211,6 +232,10 @@ pub fn compute_file_hashes(path: &Path, extra: Option<ChecksumKind>) -> Result<(
         if do_crc {
             crc = crc32_update(crc, slice);
         }
+    }
+
+    if let Some(handle) = reader_handle {
+        let _ = handle.join();
     }
 
     let sha256_hex = to_hex(&sha256.finalize());

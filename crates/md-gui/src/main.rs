@@ -87,9 +87,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     install_panic_hook(data_dir.clone());
     let _ = md_core::cleanup_stale_extension_tmp(&data_dir.join("extension"));
     let db_path = data_dir.join("md.sqlite3");
-    let default_save_dir = dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
 
     let db = Database::open(&db_path)?;
+    let default_save_dir = db
+        .get_setting("default_save_dir")
+        .ok()
+        .flatten()
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(dirs::download_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
     let mgr = {
         let _guard = runtime.enter();
         DownloadManager::new(db, EngineConfig::default())?
@@ -206,9 +213,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Push coalesced snapshots from tokio runtime onto Slint event loop.
+    // Push coalesced Arc<DownloadSnapshot> updates from tokio runtime onto Slint event loop.
     {
-        let mut rx = mgr.subscribe();
+        let mut rx = mgr.subscribe_arc();
         let ui_weak = ui.as_weak();
         let snaps_cache = Arc::clone(&latest_snapshots);
         let tray_slot = Arc::clone(&tray_handle);
@@ -240,14 +247,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if rx.changed().await.is_err() {
                     break;
                 }
-                let snaps = rx.borrow().clone();
+                let arc_snaps = rx.borrow().clone();
 
                 {
                     let mut prev = statuses_map.lock().unwrap();
                     let live_ids: std::collections::HashSet<&str> =
-                        snaps.iter().map(|s| s.id.as_str()).collect();
+                        arc_snaps.iter().map(|s| s.id.as_str()).collect();
                     prev.retain(|id, _| live_ids.contains(id.as_str()));
-                    for s in &snaps {
+                    for s in &arc_snaps {
                         let old = prev.insert(s.id.clone(), s.status);
                         if let Some(old_status) = old {
                             if old_status != DownloadStatus::Completed
@@ -279,11 +286,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
-                let active_count = snaps
+                let active_count = arc_snaps
                     .iter()
                     .filter(|s| matches!(s.status, DownloadStatus::Probing | DownloadStatus::Downloading))
                     .count();
-                let total_speed: u64 = snaps
+                let total_speed: u64 = arc_snaps
                     .iter()
                     .filter(|s| matches!(s.status, DownloadStatus::Probing | DownloadStatus::Downloading))
                     .map(|s| s.speed_bps)
@@ -295,7 +302,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = tray_tx.send((active_count, format_speed(total_speed)));
                 }
 
-                *snaps_cache.lock().unwrap() = snaps;
+                *snaps_cache.lock().unwrap() = arc_snaps.iter().map(|s| (**s).clone()).collect();
 
                 if !refresh_pending.swap(true, Ordering::AcqRel) {
                     let ui_weak = ui_weak.clone();
@@ -1177,14 +1184,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Native folder picker
+    // Native folder picker (persists default save directory)
     {
         let ui_weak = ui.as_weak();
+        let mgr_clone = mgr.clone();
         ui.on_pick_folder(move || {
-            if let Some(folder) = rfd::FileDialog::new().pick_folder()
-                && let Some(ui) = ui_weak.upgrade() {
-                    ui.set_input_save_dir(SharedString::from(folder.to_string_lossy().as_ref()));
+            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                let s = folder.to_string_lossy().to_string();
+                let _ = mgr_clone.set_setting("default_save_dir", &s);
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_input_save_dir(SharedString::from(s));
                 }
+            }
         });
     }
 

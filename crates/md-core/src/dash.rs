@@ -1,12 +1,13 @@
-use std::fs::File;
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use reqwest::Client;
 use tokio::sync::watch;
 use tracing::info;
@@ -19,8 +20,23 @@ use crate::models::{
 };
 use crate::speed::SpeedLimiter;
 
-const DASH_CONCURRENCY: usize = 8;
+const DASH_CONCURRENCY: usize = 12;
 const SEGMENT_TIMEOUT: Duration = Duration::from_secs(25);
+
+fn dash_resume_path(dest: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.resume", dest.display()))
+}
+
+fn read_resume_count(path: &Path) -> usize {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+fn write_resume_count(path: &Path, count: usize) {
+    let _ = std::fs::write(path, count.to_string());
+}
 
 fn jitter_ms(base_ms: u64) -> u64 {
     let nanos = std::time::SystemTime::now()
@@ -127,6 +143,7 @@ where
     let downloaded_bytes = Arc::new(AtomicU64::new(0));
     let base_record = Arc::new(record.clone());
     let snap_cb = Arc::new(on_snapshot);
+    let per_dl_limiter = SpeedLimiter::new(record.speed_limit_bps.unwrap_or(0));
 
     let has_audio = parsed.audio.is_some();
     let dl_res = if let Some(audio_track) = &parsed.audio {
@@ -136,6 +153,7 @@ where
             &video_track,
             &video_tmp,
             &limiter,
+            &per_dl_limiter,
             &cancel_rx,
             Arc::clone(&base_record),
             Arc::clone(&downloaded_bytes),
@@ -149,6 +167,7 @@ where
             audio_track,
             &audio_tmp,
             &limiter,
+            &per_dl_limiter,
             &cancel_rx,
             Arc::clone(&base_record),
             Arc::clone(&downloaded_bytes),
@@ -164,6 +183,7 @@ where
             &video_track,
             &video_tmp,
             &limiter,
+            &per_dl_limiter,
             &cancel_rx,
             Arc::clone(&base_record),
             Arc::clone(&downloaded_bytes),
@@ -176,11 +196,11 @@ where
 
     record.downloaded_bytes = downloaded_bytes.load(Ordering::Relaxed);
     if let Err(err) = dl_res {
-        let _ = std::fs::remove_file(&video_tmp);
-        let _ = std::fs::remove_file(&audio_tmp);
         if matches!(err, CoreError::Paused) {
+            // Preserve partial track files and `.resume` sidecars for resumable DASH pause.
             record.status = DownloadStatus::Paused;
         } else {
+            // Preserve partial tracks on failure so Retry/Resume can continue from last segment.
             record.status = DownloadStatus::Failed;
             record.error_message = Some(err.to_string());
         }
@@ -245,6 +265,7 @@ async fn download_track<F>(
     track: &DashTrack,
     dest: &Path,
     limiter: &SpeedLimiter,
+    per_dl_limiter: &SpeedLimiter,
     cancel_rx: &watch::Receiver<bool>,
     base_record: Arc<DownloadRecord>,
     downloaded_bytes: Arc<AtomicU64>,
@@ -261,45 +282,102 @@ where
     }
     urls.extend(track.segment_urls.iter().cloned());
 
-    let file = File::create(dest)?;
+    let resume_path = dash_resume_path(dest);
+    let resume_from = if dest.exists() && resume_path.exists() {
+        read_resume_count(&resume_path).min(urls.len())
+    } else {
+        0
+    };
+    if resume_from > 0 {
+        let existing_len = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+        downloaded_bytes.fetch_add(existing_len, Ordering::Relaxed);
+        done_segs.fetch_add(resume_from as u64, Ordering::Relaxed);
+    }
+
+    let file = if resume_from > 0 {
+        OpenOptions::new().create(true).append(true).open(dest)?
+    } else {
+        File::create(dest)?
+    };
     let mut out = BufWriter::with_capacity(512 * 1024, file);
     let mut last_tick = Instant::now();
     let mut window_bytes: u64 = 0;
     let mut speed_bps: u64 = 0;
 
-    let mut seg_stream = stream::iter(urls.into_iter().map(|url| {
+    let mut pending = urls.into_iter().enumerate().skip(resume_from);
+    let mut in_flight = FuturesUnordered::new();
+    let mut reorder_buf: BTreeMap<usize, axum::body::Bytes> = BTreeMap::new();
+    let mut next_write_idx = resume_from;
+    let max_reorder_in_flight = DASH_CONCURRENCY * 2;
+
+    let make_fetch = |idx: usize, url: String| {
         let c = client.clone();
         let h = headers.clone();
-        async move { fetch_bytes_with_retry(&c, &url, &h, 3).await }
-    }))
-    .buffered(DASH_CONCURRENCY);
+        async move { (idx, fetch_bytes_with_retry(&c, &url, &h, 3).await) }
+    };
 
-    while let Some(res) = seg_stream.next().await {
+    while in_flight.len() < DASH_CONCURRENCY {
+        let Some((idx, url)) = pending.next() else {
+            break;
+        };
+        in_flight.push(make_fetch(idx, url));
+    }
+
+    while let Some((idx, res)) = in_flight.next().await {
         if *cancel_rx.borrow() {
+            let _ = out.flush();
+            write_resume_count(&resume_path, next_write_idx);
             return Err(CoreError::Paused);
         }
-        let bytes = res?;
-        limiter.consume(bytes.len() as u64).await;
-        out.write_all(&bytes)?;
-        let n = bytes.len() as u64;
-        let total_dl = downloaded_bytes.fetch_add(n, Ordering::Relaxed) + n;
-        window_bytes += n;
-        let done = done_segs.fetch_add(1, Ordering::Relaxed) + 1;
-        if last_tick.elapsed() >= Duration::from_millis(180) || done == total_segs {
-            let dt = last_tick.elapsed().as_secs_f64().max(0.01);
-            let sample_bps = (window_bytes as f64 / dt) as u64;
-            speed_bps = if speed_bps == 0 {
-                sample_bps
-            } else {
-                ((speed_bps as f64) * 0.70 + (sample_bps as f64) * 0.30) as u64
+        let bytes = match res {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = out.flush();
+                write_resume_count(&resume_path, next_write_idx);
+                return Err(err);
+            }
+        };
+        reorder_buf.insert(idx, bytes);
+
+        while let Some(ready) = reorder_buf.remove(&next_write_idx) {
+            let n = ready.len() as u64;
+            limiter.consume(n).await;
+            per_dl_limiter.consume(n).await;
+            if let Err(err) = out.write_all(&ready) {
+                let _ = out.flush();
+                write_resume_count(&resume_path, next_write_idx);
+                return Err(CoreError::Io(err));
+            }
+            let total_dl = downloaded_bytes.fetch_add(n, Ordering::Relaxed) + n;
+            window_bytes += n;
+            next_write_idx += 1;
+            if next_write_idx % 8 == 0 {
+                write_resume_count(&resume_path, next_write_idx);
+            }
+            let done = done_segs.fetch_add(1, Ordering::Relaxed) + 1;
+            if last_tick.elapsed() >= Duration::from_millis(180) || done == total_segs {
+                let dt = last_tick.elapsed().as_secs_f64().max(0.01);
+                let sample_bps = (window_bytes as f64 / dt) as u64;
+                speed_bps = if speed_bps == 0 {
+                    sample_bps
+                } else {
+                    ((speed_bps as f64) * 0.70 + (sample_bps as f64) * 0.30) as u64
+                };
+                window_bytes = 0;
+                last_tick = Instant::now();
+                let mut snap_rec = (*base_record).clone();
+                snap_rec.status = DownloadStatus::Downloading;
+                snap_rec.downloaded_bytes = total_dl;
+                snap_rec.total_bytes = total_dl.checked_div(done.max(1)).map(|avg| avg * total_segs);
+                emit_dash_snapshot(on_snapshot.as_ref(), &snap_rec, speed_bps, in_flight.len().max(1));
+            }
+        }
+
+        while in_flight.len() < DASH_CONCURRENCY && reorder_buf.len() < max_reorder_in_flight {
+            let Some((next_idx, url)) = pending.next() else {
+                break;
             };
-            window_bytes = 0;
-            last_tick = Instant::now();
-            let mut snap_rec = (*base_record).clone();
-            snap_rec.status = DownloadStatus::Downloading;
-            snap_rec.downloaded_bytes = total_dl;
-            snap_rec.total_bytes = total_dl.checked_div(done).map(|avg| avg * total_segs);
-            emit_dash_snapshot(on_snapshot.as_ref(), &snap_rec, speed_bps, DASH_CONCURRENCY);
+            in_flight.push(make_fetch(next_idx, url));
         }
     }
     let _ = tokio::task::spawn_blocking(move || {
@@ -309,6 +387,7 @@ where
         }
     })
     .await;
+    let _ = std::fs::remove_file(&resume_path);
     Ok(())
 }
 

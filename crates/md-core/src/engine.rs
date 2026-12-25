@@ -127,6 +127,12 @@ impl LiveSegment {
     }
 }
 
+struct WriteCmd {
+    segment: Arc<LiveSegment>,
+    offset: u64,
+    data: Vec<u8>,
+}
+
 struct SharedState {
     segments: Mutex<Vec<Arc<LiveSegment>>>,
     next_seg_id: AtomicU64,
@@ -134,29 +140,104 @@ struct SharedState {
     active_workers: AtomicU64,
     rate_limited: AtomicBool,
     fatal_error: Mutex<Option<CoreError>>,
+    writer_error: Arc<Mutex<Option<String>>>,
+    writer_tx: Mutex<Option<std::sync::mpsc::SyncSender<WriteCmd>>>,
+    writer_join: Mutex<Option<std::thread::JoinHandle<()>>>,
     effective_host_cap: AtomicU64,
     limiter: SpeedLimiter,
+    per_download_limiter: SpeedLimiter,
     req_headers: RequestHeaders,
     file: Arc<File>,
-    #[cfg(not(unix))]
-    file_lock: Mutex<()>,
 }
 
 impl SharedState {
-    fn write_at(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            self.file.write_all_at(data, offset)
+    fn spawn_writer(
+        file: Arc<File>,
+        writer_error: Arc<Mutex<Option<String>>>,
+    ) -> (std::sync::mpsc::SyncSender<WriteCmd>, std::thread::JoinHandle<()>) {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<WriteCmd>(64);
+        let handle = std::thread::Builder::new()
+            .name("md-disk-writer".to_string())
+            .spawn(move || {
+                #[cfg(not(unix))]
+                use std::io::{Seek, SeekFrom, Write};
+                #[cfg(unix)]
+                use std::os::unix::fs::FileExt;
+
+                while let Ok(cmd) = rx.recv() {
+                    let res = {
+                        #[cfg(unix)]
+                        {
+                            file.write_all_at(&cmd.data, cmd.offset)
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let mut f = file.as_ref();
+                            f.seek(SeekFrom::Start(cmd.offset))
+                                .and_then(|_| f.write_all(&cmd.data))
+                        }
+                    };
+                    match res {
+                        Ok(()) => {
+                            cmd.segment
+                                .cursor
+                                .fetch_add(cmd.data.len() as u64, Ordering::Release);
+                        }
+                        Err(err) => {
+                            let mut guard = writer_error.lock().expect("writer_error mutex");
+                            if guard.is_none() {
+                                *guard = Some(err.to_string());
+                            }
+                            break;
+                        }
+                    }
+                }
+            })
+            .expect("failed to spawn md-disk-writer thread");
+        (tx, handle)
+    }
+
+    fn enqueue_write(
+        &self,
+        segment: Arc<LiveSegment>,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> std::io::Result<()> {
+        if let Some(msg) = self.writer_error.lock().expect("writer_error mutex").clone() {
+            return Err(std::io::Error::other(msg));
         }
-        #[cfg(not(unix))]
-        {
-            use std::io::{Seek, SeekFrom, Write};
-            let _guard = self.file_lock.lock().expect("file mutex poisoned");
-            let mut f = self.file.as_ref();
-            f.seek(SeekFrom::Start(offset))?;
-            f.write_all(data)
+        let tx = self
+            .writer_tx
+            .lock()
+            .expect("writer_tx mutex")
+            .clone()
+            .ok_or_else(|| std::io::Error::other("disk writer already closed"))?;
+        tx.send(WriteCmd {
+            segment,
+            offset,
+            data,
+        })
+        .map_err(|_| {
+            let msg = self
+                .writer_error
+                .lock()
+                .expect("writer_error mutex")
+                .clone()
+                .unwrap_or_else(|| "disk writer channel closed".to_string());
+            std::io::Error::other(msg)
+        })
+    }
+
+    fn flush_writer(&self) -> std::io::Result<()> {
+        // Closing the sender signals the writer thread to drain all queued writes and exit.
+        let _ = self.writer_tx.lock().expect("writer_tx mutex").take();
+        if let Some(handle) = self.writer_join.lock().expect("writer_join mutex").take() {
+            let _ = handle.join();
         }
+        if let Some(msg) = self.writer_error.lock().expect("writer_error mutex").take() {
+            return Err(std::io::Error::other(msg));
+        }
+        Ok(())
     }
 
     fn total_downloaded(&self) -> u64 {
@@ -358,6 +439,15 @@ pub async fn probe_url_with_headers(
     url: &str,
     req_headers: &RequestHeaders,
 ) -> Result<ProbeResult> {
+    let (probe, _resp) = probe_url_with_stream(client, url, req_headers).await?;
+    Ok(probe)
+}
+
+pub(crate) async fn probe_url_with_stream(
+    client: &Client,
+    url: &str,
+    req_headers: &RequestHeaders,
+) -> Result<(ProbeResult, Option<reqwest::Response>)> {
     // Try HEAD first.
     let head_resp = apply_request_headers(client.head(url), req_headers).send().await;
     if let Ok(resp) = head_resp
@@ -379,15 +469,18 @@ pub async fn probe_url_with_headers(
             let content_type = header_string(headers, CONTENT_TYPE);
 
             if total_bytes.is_some() {
-                return Ok(ProbeResult {
-                    total_bytes,
-                    supports_range: accept_ranges,
-                    etag,
-                    last_modified,
-                    suggested_filename,
-                    content_type,
-                    final_url,
-                });
+                return Ok((
+                    ProbeResult {
+                        total_bytes,
+                        supports_range: accept_ranges,
+                        etag,
+                        last_modified,
+                        suggested_filename,
+                        content_type,
+                        final_url,
+                    },
+                    None,
+                ));
             }
         }
 
@@ -405,7 +498,7 @@ pub async fn probe_url_with_headers(
 
     // Second fallback: plain GET without Range (some CDNs reject HEAD and Range: bytes=0-0
     // with 400/403/405/416/501 even though a normal GET succeeds).
-    let resp = if matches!(
+    let (resp, used_plain_get) = if matches!(
         status,
         StatusCode::BAD_REQUEST
             | StatusCode::FORBIDDEN
@@ -428,14 +521,14 @@ pub async fn probe_url_with_headers(
                 message: p_status.canonical_reason().unwrap_or("error").to_string(),
             });
         }
-        plain
+        (plain, true)
     } else if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
         return Err(CoreError::HttpStatus {
             status: status.as_u16(),
             message: status.canonical_reason().unwrap_or("error").to_string(),
         });
     } else {
-        range_resp
+        (range_resp, false)
     };
 
     let status = resp.status();
@@ -456,15 +549,24 @@ pub async fn probe_url_with_headers(
     let suggested_filename = parse_content_disposition(headers);
     let content_type = header_string(headers, CONTENT_TYPE);
 
-    Ok(ProbeResult {
-        total_bytes,
-        supports_range,
-        etag,
-        last_modified,
-        suggested_filename,
-        content_type,
-        final_url,
-    })
+    let reusable_resp = if used_plain_get && !supports_range {
+        Some(resp)
+    } else {
+        None
+    };
+
+    Ok((
+        ProbeResult {
+            total_bytes,
+            supports_range,
+            etag,
+            last_modified,
+            suggested_filename,
+            content_type,
+            final_url,
+        },
+        reusable_resp,
+    ))
 }
 
 pub fn infer_filename(url_str: &str, suggested: Option<&str>) -> String {
@@ -621,6 +723,7 @@ where
     };
 
     // Probe if we haven't probed yet (or total_bytes unknown).
+    let mut initial_probe_resp: Option<reqwest::Response> = None;
     if record.total_bytes.is_none() || existing_segments.is_empty() {
         record.status = DownloadStatus::Probing;
         emit_snapshot(&on_snapshot, &record, 0, 0, Vec::new());
@@ -635,8 +738,9 @@ where
         let mut last_err: Option<CoreError> = None;
         let mut probed: Option<(String, ProbeResult)> = None;
         for cand_url in candidates {
-            match probe_url_with_headers(&client, &cand_url, &req_headers).await {
-                Ok(probe) => {
+            match probe_url_with_stream(&client, &cand_url, &req_headers).await {
+                Ok((probe, resp)) => {
+                    initial_probe_resp = resp;
                     probed = Some((cand_url, probe));
                     break;
                 }
@@ -646,10 +750,11 @@ where
                     debug!("403 with forwarded User-Agent on {cand_url}; retrying with default UA");
                     let mut fallback_headers = req_headers.clone();
                     fallback_headers.user_agent = None;
-                    match probe_url_with_headers(&client, &cand_url, &fallback_headers).await {
-                        Ok(probe) => {
+                    match probe_url_with_stream(&client, &cand_url, &fallback_headers).await {
+                        Ok((probe, resp)) => {
                             req_headers.user_agent = None;
                             record.user_agent = None;
+                            initial_probe_resp = resp;
                             probed = Some((cand_url, probe));
                             break;
                         }
@@ -827,6 +932,11 @@ where
         .sum();
 
     let effective_cap = record.max_connections.min(host_cap.max(1)).max(1);
+    let file_arc = Arc::new(file);
+    let writer_error = Arc::new(Mutex::new(None));
+    let (writer_tx, writer_join) =
+        SharedState::spawn_writer(Arc::clone(&file_arc), Arc::clone(&writer_error));
+    let per_download_limiter = SpeedLimiter::new(record.speed_limit_bps.unwrap_or(0));
     let shared = Arc::new(SharedState {
         segments: Mutex::new(initial_segments.clone()),
         next_seg_id: AtomicU64::new(max_id + 1),
@@ -834,12 +944,14 @@ where
         active_workers: AtomicU64::new(0),
         rate_limited: AtomicBool::new(false),
         fatal_error: Mutex::new(None),
+        writer_error,
+        writer_tx: Mutex::new(Some(writer_tx)),
+        writer_join: Mutex::new(Some(writer_join)),
         effective_host_cap: AtomicU64::new(effective_cap as u64),
         limiter,
+        per_download_limiter,
         req_headers,
-        file: Arc::new(file),
-        #[cfg(not(unix))]
-        file_lock: Mutex::new(()),
+        file: file_arc,
     });
 
     record.status = DownloadStatus::Downloading;
@@ -882,9 +994,14 @@ where
         max_initial.min(initial_pending.len())
     };
 
-    for _ in 0..spawn_now {
+    for i in 0..spawn_now {
         if let Some(seg) = initial_pending.first().cloned() {
             initial_pending.remove(0);
+            let pre_resp = if i == 0 && !record.supports_range {
+                initial_probe_resp.take()
+            } else {
+                None
+            };
             spawn_worker(
                 client.clone(),
                 record.url.clone(),
@@ -895,9 +1012,11 @@ where
                 config.max_segment_retries,
                 cancel_rx.clone(),
                 evt_tx.clone(),
+                pre_resp,
             );
         }
     }
+    drop(initial_probe_resp);
     queued_segments.extend(initial_pending);
 
     // If resuming a single segment on a large file, consider ramping up after eval window.
@@ -948,6 +1067,7 @@ where
                                     config.max_segment_retries,
                                     cancel_rx.clone(),
                                     evt_tx.clone(),
+                                    None,
                                 );
                                 continue;
                             }
@@ -968,6 +1088,7 @@ where
                                     config.max_segment_retries,
                                     cancel_rx.clone(),
                                     evt_tx.clone(),
+                                    None,
                                 );
                             }
                         }
@@ -1066,6 +1187,7 @@ where
                                     config.max_segment_retries,
                                     cancel_rx.clone(),
                                     evt_tx.clone(),
+                                    None,
                                 );
                                 continue;
                             }
@@ -1094,6 +1216,7 @@ where
                             config.max_segment_retries,
                             cancel_rx.clone(),
                             evt_tx.clone(),
+                            None,
                         );
                     }
             }
@@ -1157,6 +1280,7 @@ where
                         config.max_segment_retries,
                         cancel_rx.clone(),
                         evt_tx.clone(),
+                        None,
                     );
                 }
             }
@@ -1181,6 +1305,10 @@ where
             }
         })
         .await;
+    }
+
+    if let Err(err) = shared.flush_writer() {
+        shared.record_fatal(CoreError::Io(err));
     }
 
     let final_segments = shared.records(&record.id);
@@ -1357,6 +1485,7 @@ fn spawn_worker(
     max_retries: u32,
     mut cancel_rx: watch::Receiver<bool>,
     evt_tx: mpsc::Sender<WorkerEvent>,
+    initial_resp: Option<reqwest::Response>,
 ) {
     segment.state.store(STATE_ACTIVE, Ordering::Release);
     shared.active_workers.fetch_add(1, Ordering::Relaxed);
@@ -1367,10 +1496,11 @@ fn spawn_worker(
             &url,
             validator.as_deref(),
             supports_range,
-            &segment,
+            segment.clone(),
             &shared,
             max_retries,
             &mut cancel_rx,
+            initial_resp,
         )
         .await;
 
@@ -1411,10 +1541,11 @@ async fn download_segment(
     url: &str,
     validator: Option<&str>,
     supports_range: bool,
-    segment: &LiveSegment,
+    segment: Arc<LiveSegment>,
     shared: &SharedState,
     max_retries: u32,
     cancel_rx: &mut watch::Receiver<bool>,
+    mut initial_resp: Option<reqwest::Response>,
 ) -> Result<()> {
     let mut attempt: u32 = 0;
 
@@ -1423,39 +1554,44 @@ async fn download_segment(
             return Err(CoreError::Paused);
         }
 
-        let start = segment.cursor.load(Ordering::Acquire);
+        let start = segment.cursor.load(Ordering::Acquire).max(segment.buffered_end.load(Ordering::Acquire));
         let end = segment.end.load(Ordering::Acquire);
         if end != u64::MAX && start >= end {
             return Ok(());
         }
 
-        let mut req = apply_request_headers(client.get(url), &shared.req_headers);
-        let sent_range = if supports_range && end != u64::MAX {
-            req = req.header(RANGE, format!("bytes={start}-{}", end - 1));
-            if let Some(v) = validator {
-                req = req.header(IF_RANGE, v);
-            }
-            true
-        } else if supports_range && start > 0 {
-            req = req.header(RANGE, format!("bytes={start}-"));
-            if let Some(v) = validator {
-                req = req.header(IF_RANGE, v);
-            }
-            true
+        let (resp, sent_range) = if let Some(pre) = initial_resp.take() {
+            (pre, false)
         } else {
-            false
-        };
-
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(err) => {
-                attempt += 1;
-                if attempt > max_retries {
-                    return Err(CoreError::Http(err));
+            let mut req = apply_request_headers(client.get(url), &shared.req_headers);
+            let sent_range = if supports_range && end != u64::MAX {
+                req = req.header(RANGE, format!("bytes={start}-{}", end - 1));
+                if let Some(v) = validator {
+                    req = req.header(IF_RANGE, v);
                 }
-                backoff_sleep(attempt, cancel_rx).await?;
-                continue;
-            }
+                true
+            } else if supports_range && start > 0 {
+                req = req.header(RANGE, format!("bytes={start}-"));
+                if let Some(v) = validator {
+                    req = req.header(IF_RANGE, v);
+                }
+                true
+            } else {
+                false
+            };
+
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(err) => {
+                    attempt += 1;
+                    if attempt > max_retries {
+                        return Err(CoreError::Http(err));
+                    }
+                    backoff_sleep(attempt, cancel_rx).await?;
+                    continue;
+                }
+            };
+            (resp, sent_range)
         };
 
         let status = resp.status();
@@ -1495,7 +1631,10 @@ async fn download_segment(
         const BASE_WRITE_BUF: usize = 256 * 1024;
         const FAST_WRITE_BUF: usize = 1024 * 1024;
         let mut write_buf: Vec<u8> = Vec::with_capacity(BASE_WRITE_BUF);
-        let mut buf_start = segment.cursor.load(Ordering::Acquire);
+        let mut buf_start = segment
+            .cursor
+            .load(Ordering::Acquire)
+            .max(segment.buffered_end.load(Ordering::Acquire));
 
         let flush_buf = |buf: &mut Vec<u8>, start_off: u64| -> std::io::Result<u64> {
             if buf.is_empty() {
@@ -1512,17 +1651,13 @@ async fn download_segment(
                 if buf.len() > max_len {
                     let dropped = (buf.len() - max_len) as u64;
                     buf.truncate(max_len);
-                    shared.write_at(start_off, buf)?;
-                    let n = buf.len() as u64;
-                    buf.clear();
-                    segment.cursor.fetch_add(n, Ordering::Release);
+                    let data = std::mem::replace(buf, Vec::with_capacity(BASE_WRITE_BUF));
+                    shared.enqueue_write(Arc::clone(&segment), start_off, data)?;
                     return Ok(dropped);
                 }
             }
-            shared.write_at(start_off, buf)?;
-            let n = buf.len() as u64;
-            buf.clear();
-            segment.cursor.fetch_add(n, Ordering::Release);
+            let data = std::mem::replace(buf, Vec::with_capacity(BASE_WRITE_BUF));
+            shared.enqueue_write(Arc::clone(&segment), start_off, data)?;
             Ok(0)
         };
 
@@ -1562,6 +1697,7 @@ async fn download_segment(
                         let flushed = write_buf.len() as u64;
                         if flushed > 0 {
                             shared.limiter.consume(flushed).await;
+                            shared.per_download_limiter.consume(flushed).await;
                             let dropped = flush_buf(&mut write_buf, buf_start)?;
                             if dropped > 0 {
                                 subtract_bytes_written(&shared.bytes_written_total, dropped);
@@ -1583,7 +1719,10 @@ async fn download_segment(
 
                     if !slice.is_empty() {
                         if write_buf.is_empty() {
-                            buf_start = segment.cursor.load(Ordering::Acquire);
+                            buf_start = segment
+                                .cursor
+                                .load(Ordering::Acquire)
+                                .max(segment.buffered_end.load(Ordering::Acquire));
                         }
                         write_buf.extend_from_slice(slice);
                         let new_buf_end = buf_start + write_buf.len() as u64;
@@ -1601,11 +1740,12 @@ async fn download_segment(
                         if write_buf.len() >= target_buf {
                             let flushed = write_buf.len() as u64;
                             shared.limiter.consume(flushed).await;
+                            shared.per_download_limiter.consume(flushed).await;
                             let dropped = flush_buf(&mut write_buf, buf_start)?;
                             if dropped > 0 {
                                 subtract_bytes_written(&shared.bytes_written_total, dropped);
                             }
-                            buf_start = segment.cursor.load(Ordering::Acquire);
+                            buf_start = new_buf_end.saturating_sub(dropped);
                         }
 
                         let elapsed = window_start.elapsed();
@@ -1622,6 +1762,7 @@ async fn download_segment(
                         let flushed = write_buf.len() as u64;
                         if flushed > 0 {
                             shared.limiter.consume(flushed).await;
+                            shared.per_download_limiter.consume(flushed).await;
                             let dropped = flush_buf(&mut write_buf, buf_start)?;
                             if dropped > 0 {
                                 subtract_bytes_written(&shared.bytes_written_total, dropped);
@@ -1636,6 +1777,7 @@ async fn download_segment(
         if !write_buf.is_empty() {
             let flushed = write_buf.len() as u64;
             shared.limiter.consume(flushed).await;
+            shared.per_download_limiter.consume(flushed).await;
             let dropped = flush_buf(&mut write_buf, buf_start)?;
             if dropped > 0 {
                 subtract_bytes_written(&shared.bytes_written_total, dropped);
@@ -1655,7 +1797,10 @@ async fn download_segment(
         }
 
         // Stream ended cleanly. Check if we reached our assigned end.
-        let final_cur = segment.cursor.load(Ordering::Acquire);
+        let final_cur = segment
+            .cursor
+            .load(Ordering::Acquire)
+            .max(segment.buffered_end.load(Ordering::Acquire));
         let final_end = segment.end.load(Ordering::Acquire);
         if final_end == u64::MAX || final_cur >= final_end {
             return Ok(());

@@ -107,16 +107,37 @@ pub struct DownloadManager {
     // Lock order: `active_cancels` before `pending_redownloads`.
     pending_redownloads: Arc<Mutex<HashMap<String, RedownloadMode>>>,
     snapshots_tx: watch::Sender<Vec<DownloadSnapshot>>,
-    snapshots_map: Arc<Mutex<HashMap<String, DownloadSnapshot>>>,
+    snapshots_arc_tx: watch::Sender<Vec<Arc<DownloadSnapshot>>>,
+    snapshots_map: Arc<Mutex<HashMap<String, Arc<DownloadSnapshot>>>>,
     queues_cache: Arc<Mutex<Vec<QueueRecord>>>,
     category_extensions: Arc<Mutex<HashMap<Category, Vec<String>>>>,
 }
 
 impl DownloadManager {
     pub fn new(db: Database, config: EngineConfig) -> Result<Self> {
-        let client = build_http_client(&config)?;
+        let mut effective_config = config;
+        if effective_config.proxy_url.is_none()
+            && let Ok(Some(p)) = db.get_setting("proxy_url")
+            && !p.trim().is_empty()
+        {
+            effective_config.proxy_url = Some(p);
+        }
+        if effective_config.proxy_bypass.is_none()
+            && let Ok(Some(b)) = db.get_setting("proxy_bypass")
+            && !b.trim().is_empty()
+        {
+            effective_config.proxy_bypass = Some(b);
+        }
+        let client = build_http_client(&effective_config)?;
 
         db.recover_interrupted()?;
+
+        let initial_speed_limit = db
+            .get_setting("speed_limit_bps")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
 
         let initial_queues = db.list_queues()?;
         let initial_cat_exts = db.load_category_extensions().unwrap_or_default();
@@ -130,21 +151,28 @@ impl DownloadManager {
             })
             .collect();
 
-        let map: HashMap<String, DownloadSnapshot> = initial_snapshots
+        let initial_arc_snapshots: Vec<Arc<DownloadSnapshot>> = initial_snapshots
             .iter()
-            .map(|s| (s.id.clone(), s.clone()))
+            .cloned()
+            .map(Arc::new)
+            .collect();
+        let map: HashMap<String, Arc<DownloadSnapshot>> = initial_arc_snapshots
+            .iter()
+            .map(|s| (s.id.clone(), Arc::clone(s)))
             .collect();
 
         let (snapshots_tx, _) = watch::channel(initial_snapshots);
+        let (snapshots_arc_tx, _) = watch::channel(initial_arc_snapshots);
 
         Ok(Self {
             db,
             client,
-            config,
-            limiter: SpeedLimiter::new(0),
+            config: effective_config,
+            limiter: SpeedLimiter::new(initial_speed_limit),
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
             pending_redownloads: Arc::new(Mutex::new(HashMap::new())),
             snapshots_tx,
+            snapshots_arc_tx,
             snapshots_map: Arc::new(Mutex::new(map)),
             queues_cache: Arc::new(Mutex::new(initial_queues)),
             category_extensions: Arc::new(Mutex::new(initial_cat_exts)),
@@ -188,8 +216,32 @@ impl DownloadManager {
         Category::from_filename_with_map(filename, &guard)
     }
 
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        self.db.get_setting(key)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.db.set_setting(key, value)
+    }
+
+    pub fn load_all_settings(&self) -> Result<HashMap<String, String>> {
+        self.db.load_all_settings()
+    }
+
+    pub fn set_download_speed_limit(&self, id: &str, limit_bps: Option<u64>) -> Result<()> {
+        let mut rec = self
+            .db
+            .get_download(id)?
+            .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
+        rec.speed_limit_bps = limit_bps.filter(|&v| v > 0);
+        self.db.update_download(&rec)?;
+        Ok(())
+    }
+
     pub fn set_speed_limit_bps(&self, limit_bps: Option<u64>) {
-        self.limiter.set_limit_bps(limit_bps.unwrap_or(0));
+        let v = limit_bps.unwrap_or(0);
+        self.limiter.set_limit_bps(v);
+        let _ = self.db.set_setting("speed_limit_bps", &v.to_string());
     }
 
     pub fn speed_limit_bps(&self) -> Option<u64> {
@@ -199,6 +251,11 @@ impl DownloadManager {
 
     pub fn subscribe(&self) -> watch::Receiver<Vec<DownloadSnapshot>> {
         self.snapshots_tx.subscribe()
+    }
+
+    /// Zero-copy subscription yielding `Arc<DownloadSnapshot>` entries.
+    pub fn subscribe_arc(&self) -> watch::Receiver<Vec<Arc<DownloadSnapshot>>> {
+        self.snapshots_arc_tx.subscribe()
     }
 
     pub fn database(&self) -> &Database {
@@ -251,7 +308,9 @@ impl DownloadManager {
                 .expect("snapshots mutex poisoned")
                 .get_mut(&existing_id)
             {
-                snap.created_at = now;
+                let mut updated = (**snap).clone();
+                updated.created_at = now;
+                *snap = Arc::new(updated);
             }
             return Err(CoreError::DuplicateUrl { existing_id });
         }
@@ -713,12 +772,23 @@ impl DownloadManager {
                 if part.exists() {
                     let _ = std::fs::remove_file(part);
                 }
+                let resume = std::path::PathBuf::from(format!("{}.resume", r.output_path().display()));
+                let _ = std::fs::remove_file(resume);
+                let _ = std::fs::remove_file(r.save_dir.join(format!("{}.video.mdpart", r.filename)));
+                let _ = std::fs::remove_file(r.save_dir.join(format!("{}.video.mdpart.resume", r.filename)));
+                let _ = std::fs::remove_file(r.save_dir.join(format!("{}.audio.mdpart", r.filename)));
+                let _ = std::fs::remove_file(r.save_dir.join(format!("{}.audio.mdpart.resume", r.filename)));
             }
         {
             let mut map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
             map.remove(id);
-            let list: Vec<DownloadSnapshot> = map.values().cloned().collect();
-            let _ = self.snapshots_tx.send(list);
+            let arc_list: Vec<Arc<DownloadSnapshot>> = map.values().cloned().collect();
+            let _ = self.snapshots_arc_tx.send(arc_list.clone());
+            if self.snapshots_tx.receiver_count() > 0 {
+                let list: Vec<DownloadSnapshot> =
+                    arc_list.iter().map(|s| (**s).clone()).collect();
+                let _ = self.snapshots_tx.send(list);
+            }
         }
         Ok(())
     }
@@ -729,8 +799,13 @@ impl DownloadManager {
         {
             let mut map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
             map.retain(|_, s| s.status != DownloadStatus::Completed);
-            let list: Vec<DownloadSnapshot> = map.values().cloned().collect();
-            let _ = self.snapshots_tx.send(list);
+            let arc_list: Vec<Arc<DownloadSnapshot>> = map.values().cloned().collect();
+            let _ = self.snapshots_arc_tx.send(arc_list.clone());
+            if self.snapshots_tx.receiver_count() > 0 {
+                let list: Vec<DownloadSnapshot> =
+                    arc_list.iter().map(|s| (**s).clone()).collect();
+                let _ = self.snapshots_tx.send(list);
+            }
         }
         Ok(removed)
     }
@@ -914,29 +989,39 @@ impl DownloadManager {
 
     pub fn list_snapshots(&self) -> Vec<DownloadSnapshot> {
         let map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
-        map.values().cloned().collect()
+        map.values().map(|s| (**s).clone()).collect()
     }
 
     fn publish_snapshot(&self, snap: DownloadSnapshot) {
-        let list = {
+        let arc_snap = Arc::new(snap);
+        let arc_list = {
             let mut map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
-            map.insert(snap.id.clone(), snap);
+            map.insert(arc_snap.id.clone(), arc_snap);
             map.values().cloned().collect::<Vec<_>>()
         };
-        let _ = self.snapshots_tx.send(list);
+        let _ = self.snapshots_arc_tx.send(arc_list.clone());
+        if self.snapshots_tx.receiver_count() > 0 {
+            let list = arc_list.iter().map(|s| (**s).clone()).collect();
+            let _ = self.snapshots_tx.send(list);
+        }
     }
 
     /// Update an existing snapshot without resurrecting a download deleted while a task was exiting.
     fn publish_existing_snapshot(&self, snap: DownloadSnapshot) {
-        let list = {
+        let arc_snap = Arc::new(snap);
+        let arc_list = {
             let mut map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
-            if !map.contains_key(&snap.id) {
+            if !map.contains_key(&arc_snap.id) {
                 return;
             }
-            map.insert(snap.id.clone(), snap);
+            map.insert(arc_snap.id.clone(), arc_snap);
             map.values().cloned().collect::<Vec<_>>()
         };
-        let _ = self.snapshots_tx.send(list);
+        let _ = self.snapshots_arc_tx.send(arc_list.clone());
+        if self.snapshots_tx.receiver_count() > 0 {
+            let list = arc_list.iter().map(|s| (**s).clone()).collect();
+            let _ = self.snapshots_tx.send(list);
+        }
     }
 }
 
