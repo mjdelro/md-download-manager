@@ -3012,7 +3012,7 @@ dependencies = [
 
 [[package]]
 name = "md-core"
-version = "0.2.19-beta"
+version = "0.2.20-beta"
 dependencies = [
  "axum",
  "blake3",
@@ -3037,7 +3037,7 @@ dependencies = [
 
 [[package]]
 name = "md-gui"
-version = "0.2.19-beta"
+version = "0.2.20-beta"
 dependencies = [
  "arboard",
  "chrono",

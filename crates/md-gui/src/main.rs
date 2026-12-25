@@ -208,6 +208,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         UI_MODELS.with(|c| *c.borrow_mut() = Some(models.clone()));
 
         runtime.spawn(async move {
+            let (tray_tx, mut tray_rx) =
+                tokio::sync::watch::channel((0usize, "0 B/s".to_string()));
+            let tray_slot_bg = Arc::clone(&tray_slot);
+            tokio::spawn(async move {
+                while tray_rx.changed().await.is_ok() {
+                    let (count, speed_str) = tray_rx.borrow().clone();
+                    let tray_opt = tray_slot_bg.lock().unwrap().clone();
+                    if let Some(tray) = tray_opt {
+                        tray.update(count, speed_str).await;
+                    }
+                }
+            });
+
             let mut last_tray_update = Instant::now() - Duration::from_secs(10);
             let mut last_tray_active: usize = usize::MAX;
 
@@ -219,6 +232,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 {
                     let mut prev = statuses_map.lock().unwrap();
+                    let live_ids: std::collections::HashSet<&str> =
+                        snaps.iter().map(|s| s.id.as_str()).collect();
+                    prev.retain(|id, _| live_ids.contains(id.as_str()));
                     for s in &snaps {
                         let old = prev.insert(s.id.clone(), s.status);
                         if let Some(old_status) = old {
@@ -264,10 +280,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if active_count != last_tray_active || last_tray_update.elapsed() >= Duration::from_secs(1) {
                     last_tray_active = active_count;
                     last_tray_update = Instant::now();
-                    let tray_opt = tray_slot.lock().unwrap().clone();
-                    if let Some(tray) = tray_opt {
-                        tray.update(active_count, format_speed(total_speed)).await;
-                    }
+                    let _ = tray_tx.send((active_count, format_speed(total_speed)));
                 }
 
                 *snaps_cache.lock().unwrap() = snaps;

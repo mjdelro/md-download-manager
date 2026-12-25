@@ -28,6 +28,8 @@ impl Database {
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
@@ -500,16 +502,29 @@ impl Database {
         Ok(())
     }
 
-    /// Update existing segment rows in place when count matches (avoids DELETE + INSERT churn).
-    pub fn checkpoint_segments(&self, download_id: &str, segments: &[SegmentRecord]) -> Result<()> {
+    /// Persist progress and segment cursors atomically in a single transaction.
+    pub fn checkpoint_progress_and_segments(
+        &self,
+        download_id: &str,
+        downloaded_bytes: u64,
+        status: DownloadStatus,
+        segments: &[SegmentRecord],
+    ) -> Result<()> {
         let mut conn = self.conn.lock().expect("db mutex poisoned");
-        let existing_count: i64 = conn.query_row(
+        let tx = conn.transaction()?;
+        let bytes_i64 = i64::try_from(downloaded_bytes).unwrap_or(i64::MAX);
+        tx.execute(
+            "UPDATE downloads SET downloaded_bytes = ?2, status = ?3, updated_at = ?4
+             WHERE id = ?1 AND status IN ('probing', 'downloading')",
+            params![download_id, bytes_i64, status.as_str(), Utc::now().to_rfc3339()],
+        )?;
+
+        let existing_count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM segments WHERE download_id = ?1",
             params![download_id],
             |row| row.get(0),
         )?;
 
-        let tx = conn.transaction()?;
         if existing_count as usize == segments.len() && !segments.is_empty() {
             let mut all_updated = true;
             {
@@ -558,6 +573,90 @@ impl Database {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Update existing segment rows in place when count matches (avoids DELETE + INSERT churn).
+    pub fn checkpoint_segments(&self, download_id: &str, segments: &[SegmentRecord]) -> Result<()> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+        let existing_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM segments WHERE download_id = ?1",
+            params![download_id],
+            |row| row.get(0),
+        )?;
+
+        if existing_count as usize == segments.len() && !segments.is_empty() {
+            let mut all_updated = true;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE segments SET cursor_byte = ?2, end_byte = ?3, state = ?4
+                     WHERE download_id = ?1 AND start_byte = ?5",
+                )?;
+                for seg in segments {
+                    let changed = stmt.execute(params![
+                        download_id,
+                        i64::try_from(seg.cursor_byte).unwrap_or(i64::MAX),
+                        seg.end_byte.map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                        seg.state.as_str(),
+                        i64::try_from(seg.start_byte).unwrap_or(i64::MAX),
+                    ])?;
+                    if changed == 0 {
+                        all_updated = false;
+                        break;
+                    }
+                }
+            }
+            if all_updated {
+                tx.commit()?;
+                return Ok(());
+            }
+        }
+
+        tx.execute(
+            "DELETE FROM segments WHERE download_id = ?1",
+            params![download_id],
+        )?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO segments (download_id, start_byte, cursor_byte, end_byte, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for seg in segments {
+                stmt.execute(params![
+                    download_id,
+                    seg.start_byte as i64,
+                    seg.cursor_byte as i64,
+                    seg.end_byte.map(|v| v as i64),
+                    seg.state.as_str(),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_all_segments(&self) -> Result<HashMap<String, Vec<SegmentRecord>>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, download_id, start_byte, cursor_byte, end_byte, state
+             FROM segments ORDER BY download_id ASC, start_byte ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(SegmentRecord {
+                id: row.get(0)?,
+                download_id: row.get(1)?,
+                start_byte: row.get::<_, i64>(2)?.max(0) as u64,
+                cursor_byte: row.get::<_, i64>(3)?.max(0) as u64,
+                end_byte: row.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u64),
+                state: SegmentState::parse(&row.get::<_, String>(5)?),
+            })
+        })?;
+        let mut map: HashMap<String, Vec<SegmentRecord>> = HashMap::new();
+        for row in rows {
+            let seg = row?;
+            map.entry(seg.download_id.clone()).or_default().push(seg);
+        }
+        Ok(map)
     }
 
     pub fn load_segments(&self, download_id: &str) -> Result<Vec<SegmentRecord>> {

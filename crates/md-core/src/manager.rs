@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -119,10 +120,14 @@ impl DownloadManager {
 
         let initial_queues = db.list_queues()?;
         let initial_cat_exts = db.load_category_extensions().unwrap_or_default();
+        let mut all_segments = db.load_all_segments().unwrap_or_default();
         let initial_snapshots: Vec<DownloadSnapshot> = db
             .list_downloads()?
             .into_iter()
-            .map(|r| record_to_snapshot(&db, r))
+            .map(|r| {
+                let segs = all_segments.remove(&r.id).unwrap_or_default();
+                record_to_snapshot_with_segments(r, segs)
+            })
             .collect();
 
         let map: HashMap<String, DownloadSnapshot> = initial_snapshots
@@ -221,10 +226,15 @@ impl DownloadManager {
     }
 
     pub fn find_duplicate_url(&self, url: &str) -> Option<String> {
-        let target = normalize_url_for_dedup(url);
+        let trimmed = url.trim();
+        let target = normalize_url_for_dedup(trimmed);
         let map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
         map.values()
-            .find(|s| normalize_url_for_dedup(&s.url) == target)
+            .find(|s| {
+                s.url == trimmed
+                    || (s.url.trim() == target && !s.url.contains('#'))
+                    || normalize_url_for_dedup(&s.url) == target
+            })
             .map(|s| s.id.clone())
     }
 
@@ -424,6 +434,7 @@ impl DownloadManager {
 
             let mgr_for_ckpt = manager.clone();
             let ckpt_id = record.id.clone();
+            let ckpt_in_flight = Arc::new(AtomicBool::new(false));
             let result = run_download(
                 client,
                 record,
@@ -436,11 +447,21 @@ impl DownloadManager {
                     mgr_for_snap.publish_existing_snapshot(snap);
                 },
                 move |dl_bytes, segs| {
+                    // Prevent overlapping checkpoints from committing out of order under slow disk I/O.
+                    if ckpt_in_flight.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
                     let db = mgr_for_ckpt.db.clone();
                     let id = ckpt_id.clone();
+                    let flag = Arc::clone(&ckpt_in_flight);
                     drop(tokio::task::spawn_blocking(move || {
-                        let _ = db.update_progress(&id, dl_bytes, DownloadStatus::Downloading);
-                        let _ = db.checkpoint_segments(&id, &segs);
+                        let _ = db.checkpoint_progress_and_segments(
+                            &id,
+                            dl_bytes,
+                            DownloadStatus::Downloading,
+                            &segs,
+                        );
+                        flag.store(false, Ordering::Release);
                     }));
                 },
             )
@@ -564,22 +585,42 @@ impl DownloadManager {
     }
 
     pub fn pause_all(&self) -> Result<()> {
-        for dl in self.db.list_downloads()? {
-            if matches!(
+        for mut dl in self.db.list_downloads()? {
+            if !matches!(
                 dl.status,
                 DownloadStatus::Queued | DownloadStatus::Probing | DownloadStatus::Downloading
             ) {
-                let _ = self.pause_download(&dl.id);
+                continue;
+            }
+            let sender = self
+                .active_cancels
+                .lock()
+                .expect("active mutex poisoned")
+                .get(&dl.id)
+                .cloned();
+            if let Some(tx) = sender {
+                let _ = tx.send(true);
+            } else {
+                dl.status = DownloadStatus::Paused;
+                let _ = self.db.update_download(&dl);
+                self.publish_snapshot(record_to_snapshot(&self.db, dl));
             }
         }
         Ok(())
     }
 
     pub fn resume_all(&self) -> Result<()> {
-        for dl in self.db.list_downloads()? {
-            if matches!(dl.status, DownloadStatus::Paused | DownloadStatus::Queued) {
-                let _ = self.resume_download(&dl.id);
+        for mut dl in self.db.list_downloads()? {
+            if !matches!(dl.status, DownloadStatus::Paused | DownloadStatus::Queued) {
+                continue;
             }
+            if dl.status == DownloadStatus::Paused {
+                dl.status = DownloadStatus::Queued;
+                dl.error_message = None;
+                let _ = self.db.update_download(&dl);
+                self.publish_snapshot(record_to_snapshot(&self.db, dl.clone()));
+            }
+            let _ = self.start_download(&dl.id);
         }
         Ok(())
     }
@@ -865,7 +906,8 @@ impl DownloadManager {
             let mut tick = tokio::time::interval(interval);
             loop {
                 tick.tick().await;
-                let _ = mgr.tick_scheduler();
+                let m = mgr.clone();
+                let _ = tokio::task::spawn_blocking(move || m.tick_scheduler()).await;
             }
         })
     }
@@ -925,9 +967,15 @@ fn resolve_unique_filename(save_dir: &std::path::Path, filename: &str) -> String
 }
 
 fn record_to_snapshot(db: &Database, r: DownloadRecord) -> DownloadSnapshot {
-    let segments = db
-        .load_segments(&r.id)
-        .unwrap_or_default()
+    let segs = db.load_segments(&r.id).unwrap_or_default();
+    record_to_snapshot_with_segments(r, segs)
+}
+
+fn record_to_snapshot_with_segments(
+    r: DownloadRecord,
+    segs: Vec<crate::models::SegmentRecord>,
+) -> DownloadSnapshot {
+    let segments = segs
         .into_iter()
         .map(|s| crate::models::SegmentSnapshot {
             id: s.id,

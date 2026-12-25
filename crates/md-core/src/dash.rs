@@ -2,6 +2,8 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{self, StreamExt};
@@ -10,7 +12,7 @@ use tokio::sync::watch;
 use tracing::info;
 use url::Url;
 
-use crate::engine::apply_request_headers;
+use crate::engine::{apply_request_headers, resolve_unique_filename};
 use crate::error::{CoreError, Result};
 use crate::models::{
     DownloadRecord, DownloadSnapshot, DownloadStatus, RequestHeaders, VerificationStatus,
@@ -18,6 +20,15 @@ use crate::models::{
 use crate::speed::SpeedLimiter;
 
 const DASH_CONCURRENCY: usize = 8;
+const SEGMENT_TIMEOUT: Duration = Duration::from_secs(25);
+
+fn jitter_ms(base_ms: u64) -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    nanos % (base_ms / 4).max(1)
+}
 
 pub fn is_dash_url(url: &str) -> bool {
     let base = url.split('?').next().unwrap_or(url);
@@ -112,58 +123,87 @@ where
             .as_ref()
             .map(|a| (a.init_url.is_some() as u64) + a.segment_urls.len() as u64)
             .unwrap_or(0);
-    let mut done_segs: u64 = 0;
+    let done_segs = Arc::new(AtomicU64::new(0));
+    let downloaded_bytes = Arc::new(AtomicU64::new(0));
+    let base_record = Arc::new(record.clone());
+    let snap_cb = Arc::new(on_snapshot);
 
-    if let Err(err) = download_track(
-        &client,
-        &req_headers,
-        &video_track,
-        &video_tmp,
-        &limiter,
-        &cancel_rx,
-        &mut record,
-        &mut done_segs,
-        total_segs,
-        &on_snapshot,
-    )
-    .await
-    {
-        let _ = std::fs::remove_file(&video_tmp);
-        let _ = std::fs::remove_file(&audio_tmp);
-        return Err((err, record));
-    }
-
-    let mut has_audio = false;
-    if let Some(audio_track) = &parsed.audio {
-        if let Err(err) = download_track(
+    let has_audio = parsed.audio.is_some();
+    let dl_res = if let Some(audio_track) = &parsed.audio {
+        let video_fut = download_track(
+            &client,
+            &req_headers,
+            &video_track,
+            &video_tmp,
+            &limiter,
+            &cancel_rx,
+            Arc::clone(&base_record),
+            Arc::clone(&downloaded_bytes),
+            Arc::clone(&done_segs),
+            total_segs,
+            Arc::clone(&snap_cb),
+        );
+        let audio_fut = download_track(
             &client,
             &req_headers,
             audio_track,
             &audio_tmp,
             &limiter,
             &cancel_rx,
-            &mut record,
-            &mut done_segs,
+            Arc::clone(&base_record),
+            Arc::clone(&downloaded_bytes),
+            Arc::clone(&done_segs),
             total_segs,
-            &on_snapshot,
+            Arc::clone(&snap_cb),
+        );
+        tokio::try_join!(video_fut, audio_fut).map(|_| ())
+    } else {
+        download_track(
+            &client,
+            &req_headers,
+            &video_track,
+            &video_tmp,
+            &limiter,
+            &cancel_rx,
+            Arc::clone(&base_record),
+            Arc::clone(&downloaded_bytes),
+            Arc::clone(&done_segs),
+            total_segs,
+            Arc::clone(&snap_cb),
         )
         .await
-        {
-            let _ = std::fs::remove_file(&video_tmp);
-            let _ = std::fs::remove_file(&audio_tmp);
-            return Err((err, record));
+    };
+
+    record.downloaded_bytes = downloaded_bytes.load(Ordering::Relaxed);
+    if let Err(err) = dl_res {
+        let _ = std::fs::remove_file(&video_tmp);
+        let _ = std::fs::remove_file(&audio_tmp);
+        if matches!(err, CoreError::Paused) {
+            record.status = DownloadStatus::Paused;
+        } else {
+            record.status = DownloadStatus::Failed;
+            record.error_message = Some(err.to_string());
         }
-        has_audio = true;
+        emit_dash_snapshot(snap_cb.as_ref(), &record, 0, 0);
+        return Err((err, record));
     }
 
     let base_stem = safe_filename
         .strip_suffix(".mpd")
         .or_else(|| safe_filename.strip_suffix(".MPD"))
         .unwrap_or(&safe_filename);
-    let final_mp4 = record.save_dir.join(format!("{base_stem}.mp4"));
+    let desired_name = format!("{base_stem}.mp4");
+    let unique_name = resolve_unique_filename(&record.save_dir, &desired_name);
+    let final_mp4 = record.save_dir.join(&unique_name);
 
     if has_audio {
-        if !mux_with_ffmpeg(&video_tmp, &audio_tmp, &final_mp4) {
+        let v_in = video_tmp.clone();
+        let a_in = audio_tmp.clone();
+        let m_out = final_mp4.clone();
+        let mux_ok = tokio::task::spawn_blocking(move || mux_with_ffmpeg(&v_in, &a_in, &m_out))
+            .await
+            .unwrap_or(false);
+        if !mux_ok {
             let _ = std::fs::remove_file(&video_tmp);
             let _ = std::fs::remove_file(&audio_tmp);
             let err = CoreError::InvalidConfig(
@@ -176,10 +216,10 @@ where
         }
         let _ = std::fs::remove_file(&video_tmp);
         let _ = std::fs::remove_file(&audio_tmp);
-        record.filename = format!("{base_stem}.mp4");
+        record.filename = unique_name;
     } else if std::fs::rename(&video_tmp, &final_mp4).is_ok() {
         let _ = std::fs::remove_file(&audio_tmp);
-        record.filename = format!("{base_stem}.mp4");
+        record.filename = unique_name;
     } else {
         let err = CoreError::InvalidConfig("Failed to finalize DASH output file.".to_string());
         record.status = DownloadStatus::Failed;
@@ -193,7 +233,7 @@ where
     }
     record.status = DownloadStatus::Completed;
     record.verification_status = VerificationStatus::Verified;
-    emit_dash_snapshot(&on_snapshot, &record, 0, 0);
+    emit_dash_snapshot(snap_cb.as_ref(), &record, 0, 0);
     info!("DASH download completed: {}", record.output_path().display());
     Ok(record)
 }
@@ -206,10 +246,11 @@ async fn download_track<F>(
     dest: &Path,
     limiter: &SpeedLimiter,
     cancel_rx: &watch::Receiver<bool>,
-    record: &mut DownloadRecord,
-    done_segs: &mut u64,
+    base_record: Arc<DownloadRecord>,
+    downloaded_bytes: Arc<AtomicU64>,
+    done_segs: Arc<AtomicU64>,
     total_segs: u64,
-    on_snapshot: &F,
+    on_snapshot: Arc<F>,
 ) -> Result<()>
 where
     F: Fn(DownloadSnapshot) + Send + Sync + 'static,
@@ -235,21 +276,16 @@ where
 
     while let Some(res) = seg_stream.next().await {
         if *cancel_rx.borrow() {
-            record.status = DownloadStatus::Paused;
-            emit_dash_snapshot(on_snapshot, record, 0, 0);
             return Err(CoreError::Paused);
         }
         let bytes = res?;
         limiter.consume(bytes.len() as u64).await;
         out.write_all(&bytes)?;
         let n = bytes.len() as u64;
-        record.downloaded_bytes += n;
+        let total_dl = downloaded_bytes.fetch_add(n, Ordering::Relaxed) + n;
         window_bytes += n;
-        *done_segs += 1;
-        if let Some(avg) = record.downloaded_bytes.checked_div(*done_segs) {
-            record.total_bytes = Some(avg * total_segs);
-        }
-        if last_tick.elapsed() >= Duration::from_millis(180) || *done_segs == total_segs {
+        let done = done_segs.fetch_add(1, Ordering::Relaxed) + 1;
+        if last_tick.elapsed() >= Duration::from_millis(180) || done == total_segs {
             let dt = last_tick.elapsed().as_secs_f64().max(0.01);
             let sample_bps = (window_bytes as f64 / dt) as u64;
             speed_bps = if speed_bps == 0 {
@@ -259,10 +295,20 @@ where
             };
             window_bytes = 0;
             last_tick = Instant::now();
-            emit_dash_snapshot(on_snapshot, record, speed_bps, DASH_CONCURRENCY);
+            let mut snap_rec = (*base_record).clone();
+            snap_rec.status = DownloadStatus::Downloading;
+            snap_rec.downloaded_bytes = total_dl;
+            snap_rec.total_bytes = total_dl.checked_div(done).map(|avg| avg * total_segs);
+            emit_dash_snapshot(on_snapshot.as_ref(), &snap_rec, speed_bps, DASH_CONCURRENCY);
         }
     }
-    out.flush()?;
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = out.flush();
+        if let Ok(inner) = out.into_inner() {
+            let _ = inner.sync_data();
+        }
+    })
+    .await;
     Ok(())
 }
 
@@ -314,28 +360,48 @@ async fn fetch_bytes_with_retry(
     url: &str,
     headers: &RequestHeaders,
     max_retries: usize,
-) -> Result<Vec<u8>> {
+) -> Result<axum::body::Bytes> {
     let mut last_err = None;
     for attempt in 0..=max_retries {
-        let resp = apply_request_headers(client.get(url), headers).send().await;
-        match resp {
-            Ok(r) if r.status().is_success() => {
-                return Ok(r.bytes().await?.to_vec());
+        let fut = async {
+            let r = apply_request_headers(client.get(url), headers)
+                .send()
+                .await
+                .map_err(|e| (None, CoreError::Http(e)))?;
+            if r.status().is_success() {
+                return r
+                    .bytes()
+                    .await
+                    .map_err(|e| (None, CoreError::Http(e)));
             }
-            Ok(r) => {
-                let code = r.status().as_u16();
-                last_err = Some(CoreError::HttpStatus {
+            let code = r.status().as_u16();
+            Err((
+                Some(code),
+                CoreError::HttpStatus {
                     status: code,
                     message: format!("DASH segment failed ({url})"),
-                });
+                },
+            ))
+        };
+        match tokio::time::timeout(SEGMENT_TIMEOUT, fut).await {
+            Ok(Ok(bytes)) => return Ok(bytes),
+            Ok(Err((Some(code), e))) => {
+                last_err = Some(e);
                 if code == 404 || code == 401 {
                     break;
                 }
             }
-            Err(e) => last_err = Some(CoreError::Http(e)),
+            Ok(Err((None, e))) => last_err = Some(e),
+            Err(_) => {
+                last_err = Some(CoreError::HttpStatus {
+                    status: 0,
+                    message: format!("DASH segment read timeout ({url})"),
+                });
+            }
         }
         if attempt < max_retries {
-            tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
+            let base_ms = 250 * (attempt as u64 + 1);
+            tokio::time::sleep(Duration::from_millis(base_ms + jitter_ms(base_ms))).await;
         }
     }
     Err(last_err.unwrap_or_else(|| CoreError::InvalidConfig("DASH segment fetch failed".to_string())))

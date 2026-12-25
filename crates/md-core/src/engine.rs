@@ -109,7 +109,10 @@ impl LiveSegment {
         if end == u64::MAX {
             return 0;
         }
-        let cursor = self.cursor.load(Ordering::Acquire);
+        let cursor = self
+            .cursor
+            .load(Ordering::Acquire)
+            .max(self.buffered_end.load(Ordering::Acquire));
         end.saturating_sub(cursor)
     }
 
@@ -315,19 +318,25 @@ async fn verify_overlap_window(
     if len == 0 {
         return Ok(true);
     }
-    let mut disk_buf = vec![0u8; len];
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        file.read_exact_at(&mut disk_buf, start)?;
-    }
-    #[cfg(not(unix))]
-    {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut f = file.try_clone()?;
-        f.seek(SeekFrom::Start(start))?;
-        f.read_exact(&mut disk_buf)?;
-    }
+    let file_clone = file.try_clone()?;
+    let disk_buf = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; len];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            file_clone.read_exact_at(&mut buf, start)?;
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut f = file_clone;
+            f.seek(SeekFrom::Start(start))?;
+            f.read_exact(&mut buf)?;
+        }
+        Ok(buf)
+    })
+    .await
+    .map_err(|e| CoreError::Io(std::io::Error::other(e)))??;
 
     let req = apply_request_headers(
         client.get(url).header(RANGE, format!("bytes={start}-{}", end - 1)),
@@ -896,6 +905,7 @@ where
     let mut prev_eval_time = Instant::now();
     let mut prev_ramp_bps: Option<f64> = None;
     let mut rate_limited_count: u32 = 0;
+    let mut last_rate_limit_at: Option<Instant> = None;
     let mut retry_not_before: Option<Instant> = None;
 
     let mut snap_tick = tokio::time::interval(config.snapshot_interval);
@@ -975,6 +985,7 @@ where
                             continue;
                         }
                         shared.rate_limited.store(true, Ordering::Relaxed);
+                        last_rate_limit_at = Some(Instant::now());
                         let cur = shared.effective_host_cap.load(Ordering::Relaxed) as u32;
                         let new_cap = (cur / 2).max(1);
                         shared.effective_host_cap.store(new_cap as u64, Ordering::Relaxed);
@@ -994,8 +1005,21 @@ where
                 }
             }
             _ = ramp_tick.tick() => {
-                if !can_split || shared.rate_limited.load(Ordering::Relaxed) {
+                if !can_split {
                     continue;
+                }
+                if shared.rate_limited.load(Ordering::Relaxed) {
+                    // Allow adaptive ramp-up/work-stealing to resume after a quiet recovery window.
+                    if let Some(last) = last_rate_limit_at
+                        && last.elapsed() >= Duration::from_secs(15)
+                    {
+                        shared.rate_limited.store(false, Ordering::Relaxed);
+                        last_rate_limit_at = None;
+                        prev_ramp_bps = None;
+                        debug!("rate-limit cooldown elapsed; re-enabling adaptive work-stealing");
+                    } else {
+                        continue;
+                    }
                 }
                 let now = Instant::now();
                 let dt = now.duration_since(prev_eval_time).as_secs_f64();
@@ -1162,8 +1186,11 @@ where
     let final_segments = shared.records(&record.id);
     record.downloaded_bytes = shared.total_downloaded();
 
-    if let Err(err) = shared.file.sync_data() {
-        warn!("file sync warning: {err}");
+    let sync_file = Arc::clone(&shared.file);
+    match tokio::task::spawn_blocking(move || sync_file.sync_data()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => warn!("file sync warning: {err}"),
+        Err(err) => warn!("file sync join warning: {err}"),
     }
 
     if paused {
@@ -1477,19 +1504,26 @@ async fn download_segment(
             let cur_end = segment.end.load(Ordering::Acquire);
             if cur_end != u64::MAX {
                 if start_off >= cur_end {
+                    let dropped = buf.len() as u64;
                     buf.clear();
-                    return Ok(0);
+                    return Ok(dropped);
                 }
                 let max_len = usize::try_from(cur_end - start_off).unwrap_or(usize::MAX);
                 if buf.len() > max_len {
+                    let dropped = (buf.len() - max_len) as u64;
                     buf.truncate(max_len);
+                    shared.write_at(start_off, buf)?;
+                    let n = buf.len() as u64;
+                    buf.clear();
+                    segment.cursor.fetch_add(n, Ordering::Release);
+                    return Ok(dropped);
                 }
             }
             shared.write_at(start_off, buf)?;
             let n = buf.len() as u64;
             buf.clear();
             segment.cursor.fetch_add(n, Ordering::Release);
-            Ok(n)
+            Ok(0)
         };
 
         let mut stream = resp.bytes_stream();
@@ -1525,7 +1559,14 @@ async fn download_segment(
                     let cur = buf_start + write_buf.len() as u64;
                     let cur_end = segment.end.load(Ordering::Acquire);
                     if cur_end != u64::MAX && cur >= cur_end {
-                        let _ = flush_buf(&mut write_buf, buf_start)?;
+                        let flushed = write_buf.len() as u64;
+                        if flushed > 0 {
+                            shared.limiter.consume(flushed).await;
+                            let dropped = flush_buf(&mut write_buf, buf_start)?;
+                            if dropped > 0 {
+                                subtract_bytes_written(&shared.bytes_written_total, dropped);
+                            }
+                        }
                         return Ok(());
                     }
 
@@ -1560,7 +1601,10 @@ async fn download_segment(
                         if write_buf.len() >= target_buf {
                             let flushed = write_buf.len() as u64;
                             shared.limiter.consume(flushed).await;
-                            flush_buf(&mut write_buf, buf_start)?;
+                            let dropped = flush_buf(&mut write_buf, buf_start)?;
+                            if dropped > 0 {
+                                subtract_bytes_written(&shared.bytes_written_total, dropped);
+                            }
                             buf_start = segment.cursor.load(Ordering::Acquire);
                         }
 
@@ -1578,7 +1622,10 @@ async fn download_segment(
                         let flushed = write_buf.len() as u64;
                         if flushed > 0 {
                             shared.limiter.consume(flushed).await;
-                            flush_buf(&mut write_buf, buf_start)?;
+                            let dropped = flush_buf(&mut write_buf, buf_start)?;
+                            if dropped > 0 {
+                                subtract_bytes_written(&shared.bytes_written_total, dropped);
+                            }
                         }
                         return Ok(());
                     }
@@ -1589,7 +1636,10 @@ async fn download_segment(
         if !write_buf.is_empty() {
             let flushed = write_buf.len() as u64;
             shared.limiter.consume(flushed).await;
-            flush_buf(&mut write_buf, buf_start)?;
+            let dropped = flush_buf(&mut write_buf, buf_start)?;
+            if dropped > 0 {
+                subtract_bytes_written(&shared.bytes_written_total, dropped);
+            }
         }
 
         if let Some(err_msg) = stream_err {
@@ -1623,9 +1673,26 @@ async fn download_segment(
     }
 }
 
+fn subtract_bytes_written(counter: &AtomicU64, amount: u64) {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(amount);
+        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 async fn backoff_sleep(attempt: u32, cancel_rx: &mut watch::Receiver<bool>) -> Result<()> {
-    let base_ms = 250u64.saturating_mul(1u64 << attempt.min(5));
-    let delay = Duration::from_millis(base_ms.min(8_000));
+    let base_ms = 250u64.saturating_mul(1u64 << attempt.min(5)).min(8_000);
+    // Add deterministic-free sub-second jitter (~0..25%) to avoid thundering-herd retries.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let jitter_ms = nanos % (base_ms / 4).max(1);
+    let delay = Duration::from_millis((base_ms + jitter_ms).min(10_000));
     tokio::select! {
         _ = tokio::time::sleep(delay) => Ok(()),
         _ = cancel_rx.changed() => {

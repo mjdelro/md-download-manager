@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{self, StreamExt};
@@ -9,6 +10,29 @@ use reqwest::Client;
 use tokio::sync::watch;
 use tracing::info;
 use url::Url;
+
+const SEGMENT_TIMEOUT: Duration = Duration::from_secs(25);
+
+fn has_ffmpeg() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+}
+
+fn jitter_ms(base_ms: u64) -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    nanos % (base_ms / 4).max(1)
+}
 
 use crate::engine::apply_request_headers;
 use crate::error::{CoreError, Result};
@@ -72,12 +96,8 @@ where
     }
 
     // Ensure output filename ends in .ts (or .mp4 if ffmpeg is available).
-    let has_ffmpeg = Command::new("ffmpeg")
-        .arg("-version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
+    let ffmpeg_ok = tokio::task::spawn_blocking(has_ffmpeg)
+        .await
         .unwrap_or(false);
 
     let stem = Path::new(&record.filename)
@@ -86,7 +106,7 @@ where
         .unwrap_or("stream")
         .to_string();
     let ts_path = record.save_dir.join(format!("{stem}.ts"));
-    let final_path = if has_ffmpeg {
+    let final_path = if ffmpeg_ok {
         record.save_dir.join(format!("{stem}.mp4"))
     } else {
         ts_path.clone()
@@ -172,24 +192,32 @@ where
         }
     }
 
-    let _ = out_file.flush();
-    if let Ok(inner) = out_file.into_inner() {
-        let _ = inner.sync_data();
-    }
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = out_file.flush();
+        if let Ok(inner) = out_file.into_inner() {
+            let _ = inner.sync_data();
+        }
+    })
+    .await;
 
     // Optional lossless remux to .mp4 via ffmpeg when installed.
-    if has_ffmpeg && final_path != ts_path {
+    if ffmpeg_ok && final_path != ts_path {
         record.verification_status = VerificationStatus::Verifying;
         emit_hls_snapshot(&on_snapshot, &record, 0, 0);
-        let remux = Command::new("ffmpeg")
-            .args(["-y", "-loglevel", "error", "-i"])
-            .arg(&ts_path)
-            .args(["-c", "copy", "-bsf:a", "aac_adtstoasc"])
-            .arg(&final_path)
-            .status();
+        let ts_in = ts_path.clone();
+        let mp4_out = final_path.clone();
+        let remux = tokio::task::spawn_blocking(move || {
+            Command::new("ffmpeg")
+                .args(["-y", "-loglevel", "error", "-i"])
+                .arg(&ts_in)
+                .args(["-c", "copy", "-bsf:a", "aac_adtstoasc"])
+                .arg(&mp4_out)
+                .status()
+        })
+        .await;
 
         match remux {
-            Ok(s) if s.success() => {
+            Ok(Ok(s)) if s.success() => {
                 let _ = std::fs::remove_file(&ts_path);
                 if let Ok(meta) = std::fs::metadata(&final_path) {
                     record.downloaded_bytes = meta.len();
@@ -349,38 +377,73 @@ async fn fetch_segment_with_retry(
     url: &str,
     req_headers: &RequestHeaders,
     max_retries: u32,
-) -> Result<Vec<u8>> {
+) -> Result<axum::body::Bytes> {
     let mut attempt = 0;
     loop {
-        match apply_request_headers(client.get(url), req_headers)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                let bytes = resp.bytes().await?;
-                return Ok(bytes.to_vec());
+        let fut = async {
+            let resp = apply_request_headers(client.get(url), req_headers)
+                .send()
+                .await
+                .map_err(|e| (None, CoreError::Http(e)))?;
+            if resp.status().is_success() {
+                let bytes = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| (None, CoreError::Http(e)))?;
+                return Ok::<_, (Option<u16>, CoreError)>(bytes);
             }
-            Ok(resp)
+            let status = resp.status();
+            let retryable = status.is_server_error()
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status == reqwest::StatusCode::FORBIDDEN;
+            Err((
+                Some(status.as_u16()),
+                if retryable {
+                    CoreError::HttpStatus {
+                        status: status.as_u16(),
+                        message: "segment fetch failed (retryable)".to_string(),
+                    }
+                } else {
+                    CoreError::HttpStatus {
+                        status: status.as_u16(),
+                        message: "segment fetch failed".to_string(),
+                    }
+                },
+            ))
+        };
+
+        match tokio::time::timeout(SEGMENT_TIMEOUT, fut).await {
+            Ok(Ok(bytes)) => return Ok(bytes),
+            Ok(Err((Some(code), err)))
                 if attempt < max_retries
-                    && (resp.status().is_server_error()
-                        || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-                        || resp.status() == reqwest::StatusCode::FORBIDDEN) =>
+                    && (code >= 500 || code == 429 || code == 403) =>
             {
+                let _ = err;
                 attempt += 1;
-                tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
+                let base_ms = 500 * attempt as u64;
+                tokio::time::sleep(Duration::from_millis(base_ms + jitter_ms(base_ms))).await;
             }
-            Ok(resp) => {
+            Ok(Err((_, err))) if attempt >= max_retries => return Err(err),
+            Ok(Err((Some(_), err))) => return Err(err),
+            Ok(Err((None, err))) => {
+                attempt += 1;
+                if attempt > max_retries {
+                    return Err(err);
+                }
+                let base_ms = 250 * attempt as u64;
+                tokio::time::sleep(Duration::from_millis(base_ms + jitter_ms(base_ms))).await;
+            }
+            Err(_) if attempt < max_retries => {
+                attempt += 1;
+                let base_ms = 300 * attempt as u64;
+                tokio::time::sleep(Duration::from_millis(base_ms + jitter_ms(base_ms))).await;
+            }
+            Err(_) => {
                 return Err(CoreError::HttpStatus {
-                    status: resp.status().as_u16(),
-                    message: "segment fetch failed".to_string(),
+                    status: 0,
+                    message: "HLS segment read timeout".to_string(),
                 });
             }
-            Err(err) if attempt < max_retries => {
-                attempt += 1;
-                tokio::time::sleep(Duration::from_millis(250 * attempt as u64)).await;
-                let _ = err;
-            }
-            Err(err) => return Err(CoreError::Http(err)),
         }
     }
 }

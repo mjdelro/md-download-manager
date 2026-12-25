@@ -6,12 +6,12 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.19-beta"
+version = "0.2.20-beta"
 edition = "2024"
 license = "MIT"
 
 [profile.release]
 strip = true
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
