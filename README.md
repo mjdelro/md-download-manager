@@ -85,7 +85,7 @@ Windows installers are currently **unsigned** while the project builds public ad
   - Automatically organizes files into `Compressed`, `Documents`, `Music`, `Programs`, `Video`, and root (`General`) folders.
   - Search bar, column sorting (`Name`, `Type`, `Date Added`), **Clear Done** (keeps files on disk), **Batch** link import (supports numeric ranges like `file[01-10].zip`), **Refresh URL**, and **Redownload** with Overwrite/Rename protection.
 - **Native GPU-accelerated UI (`md-gui`, Slint)**
-  - Dark theme, live proportional segment map, hover-only row actions, double-click to open file, right-click context menu, global speed limiter, clipboard URL auto-fill, OS notifications, and Linux DBus system tray (`ksni`) with close-to-tray when active.
+  - Dark theme, live proportional segment map, hover-only row actions, double-click to open file, right-click context menu, global speed limiter, clipboard URL auto-fill, OS notifications, and cross-platform system tray (`ksni` on Linux, `tray-icon` on Windows & macOS) with keep-in-tray on close.
 - **Shared Chrome & Firefox extension (`extension/`)**
   - Intercepts attachment links, direct media navigations (`.mp3`, `.wav`, `.mp4`, etc.), and downloadable clicks **before** the browser download manager sees them (using `webRequestBlocking` in Firefox) with an in-page confirmation banner.
   - Floating **`↓ Download`** overlay button on `<video>` and `<audio>` elements.

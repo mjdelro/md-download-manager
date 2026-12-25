@@ -148,6 +148,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     models.borrow().bind(&ui);
 
     let tray_handle: Arc<Mutex<Option<Arc<tray::TrayHandle>>>> = Arc::new(Mutex::new(None));
+    #[cfg(target_os = "linux")]
     {
         let mgr_clone = mgr.clone();
         let dl_dir = default_save_dir.clone();
@@ -159,6 +160,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 *tray_slot.lock().unwrap() = Some(Arc::new(handle));
             }
         });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Some(handle) = tray::spawn_tray_main_thread(
+            mgr.clone(),
+            default_save_dir.clone(),
+            ui.as_weak(),
+            Arc::clone(&runtime),
+        ) {
+            *tray_handle.lock().unwrap() = Some(Arc::new(handle));
+        }
     }
 
     let latest_snapshots: Arc<Mutex<Vec<DownloadSnapshot>>> =
