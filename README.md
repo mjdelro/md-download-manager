@@ -141,7 +141,7 @@ cargo build --release -p md-gui
 
 - **Linux AppImage:** `./packaging/linux/build-appimage.sh`
 - **macOS DMG (on macOS):** `./packaging/macos/build-dmg.sh`
-- **Windows MSI (on Windows with WiX v4):** `.\packaging\windows\build-msi.ps1 -Version 0.2.0`
+- **Windows MSI (on Windows with WiX v4):** `.\packaging\windows\build-msi.ps1 -Version 0.2.20`
 
 Pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds and publishes the Linux AppImage, macOS DMG, Windows MSI, and browser extension `.xpi` to GitHub Releases.
 
