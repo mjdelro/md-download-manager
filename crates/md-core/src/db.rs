@@ -451,7 +451,8 @@ impl Database {
         Ok(())
     }
 
-    /// Persist progress and segment cursors atomically in a single transaction.
+    /// Persist progress and segment cursors atomically in a single transaction,
+    /// only when the download is still actively probing/downloading.
     pub fn checkpoint_progress_and_segments(
         &self,
         download_id: &str,
@@ -462,12 +463,14 @@ impl Database {
         let mut conn = self.conn.lock().expect("db mutex poisoned");
         let tx = conn.transaction()?;
         let bytes_i64 = i64::try_from(downloaded_bytes).unwrap_or(i64::MAX);
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE downloads SET downloaded_bytes = ?2, status = ?3, updated_at = ?4
              WHERE id = ?1 AND status IN ('probing', 'downloading')",
             params![download_id, bytes_i64, status.as_str(), Utc::now().to_rfc3339()],
         )?;
-        checkpoint_segments_tx(&tx, download_id, segments)?;
+        if changed > 0 {
+            checkpoint_segments_tx(&tx, download_id, segments)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -811,5 +814,22 @@ mod tests {
         let loaded = db.load_all_segments().unwrap();
         assert_eq!(loaded.get("dl-1").unwrap()[0].cursor_byte, 500);
         assert_eq!(db.get_download("dl-1").unwrap().unwrap().downloaded_bytes, 500);
+
+        // Once paused, a late checkpoint must NOT overwrite newer segment state.
+        let mut paused = dl.clone();
+        paused.status = DownloadStatus::Paused;
+        paused.downloaded_bytes = 500;
+        db.update_download(&paused).unwrap();
+        let stale_segs = vec![SegmentRecord {
+            id: 1,
+            download_id: "dl-1".to_string(),
+            start_byte: 0,
+            cursor_byte: 100,
+            end_byte: Some(1000),
+            state: SegmentState::Active,
+        }];
+        db.checkpoint_progress_and_segments("dl-1", 100, DownloadStatus::Downloading, &stale_segs)
+            .unwrap();
+        assert_eq!(db.load_segments("dl-1").unwrap()[0].cursor_byte, 500);
     }
 }

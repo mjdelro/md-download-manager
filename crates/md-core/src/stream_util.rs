@@ -15,15 +15,25 @@ pub(crate) fn resume_path(dest: &Path) -> PathBuf {
     PathBuf::from(format!("{}.resume", dest.display()))
 }
 
-pub(crate) fn read_resume_count(path: &Path) -> usize {
-    std::fs::read_to_string(path)
-        .ok()
+pub(crate) fn read_resume_count(path: &Path, expected_url: &str) -> usize {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    let mut lines = raw.lines();
+    let Some(saved_url) = lines.next() else {
+        return 0;
+    };
+    if saved_url != expected_url {
+        return 0;
+    }
+    lines
+        .next()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(0)
 }
 
-pub(crate) fn write_resume_count(path: &Path, count: usize) {
-    let _ = std::fs::write(path, count.to_string());
+pub(crate) fn write_resume_count(path: &Path, url: &str, count: usize) {
+    let _ = std::fs::write(path, format!("{url}\n{count}"));
 }
 
 pub(crate) fn jitter_ms(base_ms: u64) -> u64 {
@@ -81,4 +91,18 @@ pub(crate) async fn fetch_manifest_text(
         buf.extend_from_slice(&bytes);
     }
     Ok((final_url, String::from_utf8_lossy(&buf).into_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_count_guards_against_url_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stream.ts.resume");
+        write_resume_count(&path, "https://example.com/a.m3u8", 42);
+        assert_eq!(read_resume_count(&path, "https://example.com/a.m3u8"), 42);
+        assert_eq!(read_resume_count(&path, "https://example.com/b.m3u8"), 0);
+    }
 }

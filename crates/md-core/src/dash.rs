@@ -264,7 +264,7 @@ where
 
     let resume_path = dash_resume_path(dest);
     let resume_from = if dest.exists() && resume_path.exists() {
-        read_resume_count(&resume_path).min(urls.len())
+        read_resume_count(&resume_path, &base_record.url).min(urls.len())
     } else {
         0
     };
@@ -303,17 +303,27 @@ where
         in_flight.push(make_fetch(idx, url));
     }
 
-    while let Some((idx, res)) = in_flight.next().await {
-        if *cancel_rx.borrow() {
-            let _ = out.flush();
-            write_resume_count(&resume_path, next_write_idx);
-            return Err(CoreError::Paused);
-        }
+    let mut cancel_watch = cancel_rx.clone();
+    loop {
+        let (idx, res) = tokio::select! {
+            _ = cancel_watch.changed() => {
+                if *cancel_watch.borrow() {
+                    let _ = out.flush();
+                    write_resume_count(&resume_path, &base_record.url, next_write_idx);
+                    return Err(CoreError::Paused);
+                }
+                continue;
+            }
+            next = in_flight.next() => match next {
+                Some(pair) => pair,
+                None => break,
+            },
+        };
         let bytes = match res {
             Ok(b) => b,
             Err(err) => {
                 let _ = out.flush();
-                write_resume_count(&resume_path, next_write_idx);
+                write_resume_count(&resume_path, &base_record.url, next_write_idx);
                 return Err(err);
             }
         };
@@ -325,14 +335,15 @@ where
             per_dl_limiter.consume(n).await;
             if let Err(err) = out.write_all(&ready) {
                 let _ = out.flush();
-                write_resume_count(&resume_path, next_write_idx);
+                write_resume_count(&resume_path, &base_record.url, next_write_idx);
                 return Err(CoreError::Io(err));
             }
             let total_dl = downloaded_bytes.fetch_add(n, Ordering::Relaxed) + n;
             window_bytes += n;
             next_write_idx += 1;
             if next_write_idx % 8 == 0 {
-                write_resume_count(&resume_path, next_write_idx);
+                let _ = out.flush();
+                write_resume_count(&resume_path, &base_record.url, next_write_idx);
             }
             let done = done_segs.fetch_add(1, Ordering::Relaxed) + 1;
             if last_tick.elapsed() >= Duration::from_millis(180) || done == total_segs {

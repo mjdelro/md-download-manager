@@ -141,7 +141,7 @@ struct SharedState {
     rate_limited: AtomicBool,
     fatal_error: Mutex<Option<CoreError>>,
     writer_error: Arc<Mutex<Option<String>>>,
-    writer_tx: Mutex<Option<std::sync::mpsc::SyncSender<WriteCmd>>>,
+    writer_tx: Mutex<Option<tokio::sync::mpsc::Sender<WriteCmd>>>,
     writer_join: Mutex<Option<std::thread::JoinHandle<()>>>,
     effective_host_cap: AtomicU64,
     limiter: SpeedLimiter,
@@ -154,8 +154,8 @@ impl SharedState {
     fn spawn_writer(
         file: Arc<File>,
         writer_error: Arc<Mutex<Option<String>>>,
-    ) -> (std::sync::mpsc::SyncSender<WriteCmd>, std::thread::JoinHandle<()>) {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<WriteCmd>(64);
+    ) -> std::io::Result<(tokio::sync::mpsc::Sender<WriteCmd>, std::thread::JoinHandle<()>)> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<WriteCmd>(64);
         let handle = std::thread::Builder::new()
             .name("md-disk-writer".to_string())
             .spawn(move || {
@@ -164,7 +164,7 @@ impl SharedState {
                 #[cfg(unix)]
                 use std::os::unix::fs::FileExt;
 
-                while let Ok(cmd) = rx.recv() {
+                while let Some(cmd) = rx.blocking_recv() {
                     let res = {
                         #[cfg(unix)]
                         {
@@ -192,12 +192,11 @@ impl SharedState {
                         }
                     }
                 }
-            })
-            .expect("failed to spawn md-disk-writer thread");
-        (tx, handle)
+            })?;
+        Ok((tx, handle))
     }
 
-    fn enqueue_write(
+    async fn enqueue_write(
         &self,
         segment: Arc<LiveSegment>,
         offset: u64,
@@ -217,6 +216,7 @@ impl SharedState {
             offset,
             data,
         })
+        .await
         .map_err(|_| {
             let msg = self
                 .writer_error
@@ -941,7 +941,14 @@ where
     let file_arc = Arc::new(file);
     let writer_error = Arc::new(Mutex::new(None));
     let (writer_tx, writer_join) =
-        SharedState::spawn_writer(Arc::clone(&file_arc), Arc::clone(&writer_error));
+        match SharedState::spawn_writer(Arc::clone(&file_arc), Arc::clone(&writer_error)) {
+            Ok(pair) => pair,
+            Err(err) => {
+                record.status = DownloadStatus::Failed;
+                record.error_message = Some(format!("failed to start disk writer: {err}"));
+                return Err((CoreError::Io(err), record, existing_segments));
+            }
+        };
     let per_download_limiter = SpeedLimiter::new(record.speed_limit_bps.unwrap_or(0));
     let shared = Arc::new(SharedState {
         segments: Mutex::new(initial_segments.clone()),
@@ -1277,17 +1284,17 @@ where
         Err(err) => warn!("file sync join warning: {err}"),
     }
 
-    if paused {
-        record.status = DownloadStatus::Paused;
-        emit_snapshot(&on_snapshot, &record, 0, 0, shared.snapshots());
-        return Err((CoreError::Paused, record, final_segments));
-    }
-
     if let Some(err) = shared.fatal_error.lock().expect("fatal_error mutex").take() {
         record.status = DownloadStatus::Failed;
         record.error_message = Some(err.to_string());
         emit_snapshot(&on_snapshot, &record, 0, 0, shared.snapshots());
         return Err((err, record, final_segments));
+    }
+
+    if paused {
+        record.status = DownloadStatus::Paused;
+        emit_snapshot(&on_snapshot, &record, 0, 0, shared.snapshots());
+        return Err((CoreError::Paused, record, final_segments));
     }
 
     let all_done = final_segments
@@ -1560,31 +1567,6 @@ async fn download_segment(
             .load(Ordering::Acquire)
             .max(segment.buffered_end.load(Ordering::Acquire));
 
-        let flush_buf = |buf: &mut Vec<u8>, start_off: u64| -> std::io::Result<u64> {
-            if buf.is_empty() {
-                return Ok(0);
-            }
-            let cur_end = segment.end.load(Ordering::Acquire);
-            if cur_end != u64::MAX {
-                if start_off >= cur_end {
-                    let dropped = buf.len() as u64;
-                    buf.clear();
-                    return Ok(dropped);
-                }
-                let max_len = usize::try_from(cur_end - start_off).unwrap_or(usize::MAX);
-                if buf.len() > max_len {
-                    let dropped = (buf.len() - max_len) as u64;
-                    buf.truncate(max_len);
-                    let data = std::mem::replace(buf, Vec::with_capacity(BASE_WRITE_BUF));
-                    shared.enqueue_write(Arc::clone(&segment), start_off, data)?;
-                    return Ok(dropped);
-                }
-            }
-            let data = std::mem::replace(buf, Vec::with_capacity(BASE_WRITE_BUF));
-            shared.enqueue_write(Arc::clone(&segment), start_off, data)?;
-            Ok(0)
-        };
-
         let mut stream = resp.bytes_stream();
         let mut window_bytes: u64 = 0;
         let mut window_start = Instant::now();
@@ -1594,7 +1576,7 @@ async fn download_segment(
             tokio::select! {
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
-                        let _ = flush_buf(&mut write_buf, buf_start);
+                        let _ = flush_limited(shared, &mut write_buf, buf_start, &segment, BASE_WRITE_BUF).await;
                         return Err(CoreError::Paused);
                     }
                 }
@@ -1618,7 +1600,7 @@ async fn download_segment(
                     let cur = buf_start + write_buf.len() as u64;
                     let cur_end = segment.end.load(Ordering::Acquire);
                     if cur_end != u64::MAX && cur >= cur_end {
-                        let _ = flush_limited(shared, &mut write_buf, buf_start, &flush_buf).await?;
+                        let _ = flush_limited(shared, &mut write_buf, buf_start, &segment, BASE_WRITE_BUF).await?;
                         return Ok(());
                     }
 
@@ -1655,7 +1637,7 @@ async fn download_segment(
                         };
                         if write_buf.len() >= target_buf {
                             let dropped =
-                                flush_limited(shared, &mut write_buf, buf_start, &flush_buf).await?;
+                                flush_limited(shared, &mut write_buf, buf_start, &segment, BASE_WRITE_BUF).await?;
                             buf_start = new_buf_end.saturating_sub(dropped);
                         }
 
@@ -1670,14 +1652,14 @@ async fn download_segment(
 
                     let new_cur = buf_start + write_buf.len() as u64;
                     if cur_end != u64::MAX && new_cur >= cur_end {
-                        let _ = flush_limited(shared, &mut write_buf, buf_start, &flush_buf).await?;
+                        let _ = flush_limited(shared, &mut write_buf, buf_start, &segment, BASE_WRITE_BUF).await?;
                         return Ok(());
                     }
                 }
             }
         }
 
-        let _ = flush_limited(shared, &mut write_buf, buf_start, &flush_buf).await?;
+        let _ = flush_limited(shared, &mut write_buf, buf_start, &segment, BASE_WRITE_BUF).await?;
 
         if let Some(err_msg) = stream_err {
             attempt += 1;
@@ -1717,7 +1699,8 @@ async fn flush_limited(
     shared: &SharedState,
     write_buf: &mut Vec<u8>,
     buf_start: u64,
-    flush_buf: &impl Fn(&mut Vec<u8>, u64) -> std::io::Result<u64>,
+    segment: &Arc<LiveSegment>,
+    base_cap: usize,
 ) -> std::io::Result<u64> {
     let flushed = write_buf.len() as u64;
     if flushed == 0 {
@@ -1725,7 +1708,31 @@ async fn flush_limited(
     }
     shared.limiter.consume(flushed).await;
     shared.per_download_limiter.consume(flushed).await;
-    let dropped = flush_buf(write_buf, buf_start)?;
+
+    let cur_end = segment.end.load(Ordering::Acquire);
+    let dropped = if cur_end != u64::MAX {
+        if buf_start >= cur_end {
+            let d = write_buf.len() as u64;
+            write_buf.clear();
+            subtract_bytes_written(&shared.bytes_written_total, d);
+            return Ok(d);
+        }
+        let max_len = usize::try_from(cur_end - buf_start).unwrap_or(usize::MAX);
+        if write_buf.len() > max_len {
+            let d = (write_buf.len() - max_len) as u64;
+            write_buf.truncate(max_len);
+            d
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    let data = std::mem::replace(write_buf, Vec::with_capacity(base_cap));
+    shared
+        .enqueue_write(Arc::clone(segment), buf_start, data)
+        .await?;
     if dropped > 0 {
         subtract_bytes_written(&shared.bytes_written_total, dropped);
     }

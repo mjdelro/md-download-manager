@@ -125,7 +125,7 @@ where
 
     let total_segs = segment_urls.len() as u64;
     let resume_from = if ts_path.exists() && resume_path.exists() {
-        read_resume_count(&resume_path).min(segment_urls.len())
+        read_resume_count(&resume_path, &record.url).min(segment_urls.len())
     } else {
         0
     };
@@ -174,20 +174,30 @@ where
         in_flight.push(make_fetch(idx, seg));
     }
 
-    while let Some((idx, res)) = in_flight.next().await {
-        if *cancel_rx.borrow() {
-            let _ = out_file.flush();
-            write_resume_count(&resume_path, next_write_idx);
-            record.status = DownloadStatus::Paused;
-            emit_hls_snapshot(&on_snapshot, &record, 0, 0);
-            return Err((CoreError::Paused, record));
-        }
+    let mut cancel_watch = cancel_rx.clone();
+    loop {
+        let (idx, res) = tokio::select! {
+            _ = cancel_watch.changed() => {
+                if *cancel_watch.borrow() {
+                    let _ = out_file.flush();
+                    write_resume_count(&resume_path, &record.url, next_write_idx);
+                    record.status = DownloadStatus::Paused;
+                    emit_hls_snapshot(&on_snapshot, &record, 0, 0);
+                    return Err((CoreError::Paused, record));
+                }
+                continue;
+            }
+            next = in_flight.next() => match next {
+                Some(pair) => pair,
+                None => break,
+            },
+        };
 
         let bytes = match res {
             Ok(b) => b,
             Err(err) => {
                 let _ = out_file.flush();
-                write_resume_count(&resume_path, next_write_idx);
+                write_resume_count(&resume_path, &record.url, next_write_idx);
                 record.status = DownloadStatus::Failed;
                 record.error_message = Some(format!("HLS segment {}/{}: {err}", idx + 1, total_segs));
                 emit_hls_snapshot(&on_snapshot, &record, 0, 0);
@@ -204,7 +214,7 @@ where
             per_dl_limiter.consume(len).await;
             if let Err(err) = out_file.write_all(&ready) {
                 let _ = out_file.flush();
-                write_resume_count(&resume_path, next_write_idx);
+                write_resume_count(&resume_path, &record.url, next_write_idx);
                 record.status = DownloadStatus::Failed;
                 record.error_message = Some(err.to_string());
                 return Err((CoreError::Io(err), record));
@@ -213,7 +223,8 @@ where
             window_bytes += len;
             next_write_idx += 1;
             if next_write_idx % 8 == 0 {
-                write_resume_count(&resume_path, next_write_idx);
+                let _ = out_file.flush();
+                write_resume_count(&resume_path, &record.url, next_write_idx);
             }
             let done_segs = next_write_idx as u64;
             record.total_bytes = Some((record.downloaded_bytes / done_segs.max(1)) * total_segs);
