@@ -189,6 +189,7 @@ fn sideload_firefox(
     target: &BrowserTarget,
     fetched_xpi: Option<&(String, PathBuf)>,
 ) -> (bool, String) {
+    crate::native_host::install_native_host_manifests();
     let xpi_resolved = fetched_xpi
         .map(|(v, p)| (v.clone(), p.clone(), true))
         .or_else(|| find_latest_local_xpi(true).map(|(v, p)| (v, p, false)))

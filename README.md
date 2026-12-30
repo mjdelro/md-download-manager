@@ -5,12 +5,12 @@
 <h1 align="center">MD Download Manager</h1>
 
 <p align="center">
-  <strong>v0.3.4</strong> — A fast, lightweight native desktop download manager written in Rust and Slint.
+  <strong>v0.3.5</strong> — A fast, lightweight native desktop download manager written in Rust and Slint.
 </p>
 
 <p align="center">
-  <a href="https://github.com/mjdelro/md-download-manager/releases/tag/v0.3.4">
-    <img src="https://img.shields.io/badge/release-v0.3.4-6bb38a?style=for-the-badge" alt="Release v0.3.4" />
+  <a href="https://github.com/mjdelro/md-download-manager/releases/tag/v0.3.5">
+    <img src="https://img.shields.io/badge/release-v0.3.5-6bb38a?style=for-the-badge" alt="Release v0.3.5" />
   </a>
   <a href="https://github.com/mjdelro/md-download-manager/actions/workflows/release.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/mjdelro/md-download-manager/release.yml?style=for-the-badge&label=build" alt="Build Status" />
@@ -41,17 +41,17 @@
 
 | Platform | Package | Link |
 |---|---|---|
-| **Linux (x86_64)** | AppImage | [MDDownloadManager-0.3.4-x86_64.AppImage](https://github.com/mjdelro/md-download-manager/releases/download/v0.3.4/MDDownloadManager-0.3.4-x86_64.AppImage) |
-| **Windows (x64)** | MSI Installer | [MDDownloadManager-0.3.4-x64.msi](https://github.com/mjdelro/md-download-manager/releases/download/v0.3.4/MDDownloadManager-0.3.4-x64.msi) |
-| **macOS (Apple Silicon)** | DMG | [MDDownloadManager-0.3.4-arm64.dmg](https://github.com/mjdelro/md-download-manager/releases/download/v0.3.4/MDDownloadManager-0.3.4-arm64.dmg) |
-| **Firefox (Signed)** | Signed XPI | [md-download-manager-0.2.8-signed.xpi](https://github.com/mjdelro/md-download-manager/releases/latest/download/md-download-manager-0.2.8-signed.xpi) |
+| **Linux (x86_64)** | AppImage | [MDDownloadManager-0.3.5-x86_64.AppImage](https://github.com/mjdelro/md-download-manager/releases/download/v0.3.5/MDDownloadManager-0.3.5-x86_64.AppImage) |
+| **Windows (x64)** | MSI Installer | [MDDownloadManager-0.3.5-x64.msi](https://github.com/mjdelro/md-download-manager/releases/download/v0.3.5/MDDownloadManager-0.3.5-x64.msi) |
+| **macOS (Apple Silicon)** | DMG | [MDDownloadManager-0.3.5-arm64.dmg](https://github.com/mjdelro/md-download-manager/releases/download/v0.3.5/MDDownloadManager-0.3.5-arm64.dmg) |
+| **Firefox (Signed)** | Signed XPI | [md-download-manager-0.2.9-signed.xpi](https://github.com/mjdelro/md-download-manager/releases/latest/download/md-download-manager-0.2.9-signed.xpi) |
 
 Browse all versions on the [Releases page](https://github.com/mjdelro/md-download-manager/releases).
 
 > **Linux AppImage quick start:**
 > ```bash
-> chmod +x MDDownloadManager-0.3.4-x86_64.AppImage
-> ./MDDownloadManager-0.3.4-x86_64.AppImage
+> chmod +x MDDownloadManager-0.3.5-x86_64.AppImage
+> ./MDDownloadManager-0.3.5-x86_64.AppImage
 > ```
 
 ### Code Signing & Verification
@@ -86,7 +86,7 @@ Windows installers are currently **unsigned** while the project builds public ad
   - Search, column sorting (`Name`, `Type`, `Date Added`), **Clear Done** (keeps files on disk), **Batch** import (`file[01-10].zip`), **Refresh URL**, and **Redownload** with Overwrite/Rename protection.
 - **Native GPU-accelerated UI (`md-gui`, Slint)**
   - Dark theme, live proportional segment map, hover-only row actions, double-click to open file, right-click context menu, persisted global speed limiter & save folder, clipboard URL auto-fill, OS notifications, and cross-platform system tray (`ksni` on Linux, `tray-icon` on Windows & macOS) with keep-in-tray on close.
-- **Shared Chrome & Firefox extension (`extension/` v0.2.8)**
+- **Shared Chrome & Firefox extension (`extension/` v0.2.9)**
   - Intercepts attachment links, direct media navigations, and downloadable clicks **before** the browser download manager sees them (`webRequestBlocking` in Firefox) with an in-page confirmation banner and duplicate prompt.
   - Floating **`↓ Download`** overlay button on `<video>` and `<audio>` elements.
 
@@ -108,7 +108,7 @@ Windows installers are currently **unsigned** while the project builds public ad
 The desktop app exposes a loopback API on `http://127.0.0.1:15151`.
 
 ### Firefox (140+)
-Install permanently using the Mozilla-signed add-on from [Releases](https://github.com/mjdelro/md-download-manager/releases/latest/download/md-download-manager-0.2.8-signed.xpi) (open the downloaded `.xpi` in Firefox or drag it into `about:addons`).
+Install permanently using the Mozilla-signed add-on from [Releases](https://github.com/mjdelro/md-download-manager/releases/latest/download/md-download-manager-0.2.9-signed.xpi) (open the downloaded `.xpi` in Firefox or drag it into `about:addons`).
 
 For development, you can also open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** and select `extension/manifest.json`.
 
@@ -140,7 +140,7 @@ cargo build --release -p md-gui
 
 - **Linux AppImage:** `./packaging/linux/build-appimage.sh`
 - **macOS DMG (on macOS):** `./packaging/macos/build-dmg.sh`
-- **Windows MSI (on Windows with WiX v4):** `.\packaging\windows\build-msi.ps1 -Version 0.3.4`
+- **Windows MSI (on Windows with WiX v4):** `.\packaging\windows\build-msi.ps1 -Version 0.3.5`
 
 Pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds and publishes the Linux AppImage, macOS DMG, Windows MSI, and browser extension `.xpi` to GitHub Releases.
 

@@ -1,5 +1,6 @@
 const api = globalThis.browser ?? globalThis.chrome;
 const API_BASE = "http://127.0.0.1:15151";
+const NATIVE_HOST = "com.mjdelro.md_download_manager";
 const MENU_LINK_ID = "md-dm-download-link";
 const DOWNLOAD_MIME_RE =
   /^(application\/(octet-stream|zip|x-zip-compressed|x-rar-compressed|x-7z-compressed|x-tar|gzip|x-bzip2|x-xz|x-iso9660-image|x-msdownload|x-debian-package|x-rpm|x-apple-diskimage|pdf|epub\+zip)|audio\/|video\/)/i;
@@ -16,7 +17,32 @@ const DEFAULT_SETTINGS = {
 let desktopOnline = false;
 let autoInterceptCached = true;
 let lastPingMs = 0;
+let wakePromise = null;
 const pendingEraseIds = new Set();
+
+function wakeDesktop() {
+  if (!api.runtime?.sendNativeMessage) {
+    return Promise.resolve(false);
+  }
+  if (wakePromise) {
+    return wakePromise;
+  }
+  wakePromise = Promise.resolve()
+    .then(() => api.runtime.sendNativeMessage(NATIVE_HOST, { action: "start" }))
+    .then((resp) => {
+      if (resp?.ok) {
+        desktopOnline = true;
+        updateBadge().catch(() => {});
+        return true;
+      }
+      return false;
+    })
+    .catch(() => false)
+    .finally(() => {
+      wakePromise = null;
+    });
+  return wakePromise;
+}
 
 function sanitizeFilename(name) {
   if (!name) return undefined;
@@ -205,11 +231,25 @@ async function sendToDesktop({
     payload.user_agent = userAgent;
   }
 
-  const resp = await fetch(`${API_BASE}/add`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
-  });
+  const body = JSON.stringify(payload);
+  let resp;
+  try {
+    resp = await fetch(`${API_BASE}/add`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body
+    });
+  } catch (err) {
+    const woke = await wakeDesktop();
+    if (!woke) {
+      throw err;
+    }
+    resp = await fetch(`${API_BASE}/add`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body
+    });
+  }
 
   if (!resp.ok) {
     const text = await resp.text().catch(() => "");
@@ -511,7 +551,10 @@ api.downloads.onCreated.addListener(async (item) => {
     return;
   }
 
-  const online = await pingDesktop(false);
+  let online = await pingDesktop(false);
+  if (!online) {
+    online = await wakeDesktop();
+  }
   if (!online) {
     return;
   }

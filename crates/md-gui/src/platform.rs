@@ -255,7 +255,7 @@ pub fn set_autostart_enabled(enabled: bool) {
                 escaped
             };
             let content = format!(
-                "[Desktop Entry]\nType=Application\nName=MD Download Manager\nComment=Fast native multi-connection download manager\nExec={exec_path}\nIcon=md-download-manager\nCategories=Network;FileTransfer;\nTerminal=false\nStartupWMClass=md-download-manager\nX-GNOME-Autostart-enabled=true\n"
+                "[Desktop Entry]\nType=Application\nName=MD Download Manager\nComment=Fast native multi-connection download manager\nExec={exec_path} --minimized\nIcon=md-download-manager\nCategories=Network;FileTransfer;\nTerminal=false\nStartupWMClass=md-download-manager\nX-GNOME-Autostart-enabled=true\n"
             );
             if let Err(err) = std::fs::write(&path, content) {
                 warn!("failed to write autostart desktop entry: {err}");
@@ -285,7 +285,7 @@ pub fn set_autostart_enabled(enabled: bool) {
                 .replace('"', "&quot;")
                 .replace('\'', "&apos;");
             let content = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>com.mddownloadmanager.app</string><key>ProgramArguments</key><array><string>{exec_path}</string></array><key>RunAtLoad</key><true/></dict></plist>\n"
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>com.mddownloadmanager.app</string><key>ProgramArguments</key><array><string>{exec_path}</string><string>--minimized</string></array><key>RunAtLoad</key><true/></dict></plist>\n"
             );
             let _ = std::fs::write(&path, content);
         } else if path.exists() {
@@ -297,7 +297,7 @@ pub fn set_autostart_enabled(enabled: bool) {
     {
         if enabled {
             if let Some(p) = exe {
-                let val = format!("\"{}\"", p.display());
+                let val = format!("\"{}\" --minimized", p.display());
                 let _ = Command::new("reg")
                     .args([
                         "add",

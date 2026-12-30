@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod extensions;
+mod native_host;
 mod platform;
 mod tray;
 
@@ -57,6 +58,11 @@ impl UiModels {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Handle browser Native Messaging before initializing logging so stdout stays clean.
+    if std::env::args().any(|a| a == "--native-host") {
+        return native_host::run_native_host();
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -102,6 +108,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         DownloadManager::new(db, EngineConfig::default())?
     };
     let _ = mgr.cleanup_orphaned_partials(&default_save_dir, Duration::from_secs(7 * 24 * 3600));
+    native_host::install_native_host_manifests();
+    if mgr.get_setting("autostart_initialized").ok().flatten().is_none() {
+        platform::set_autostart_enabled(true);
+        let _ = mgr.set_setting("autostart_initialized", "1");
+    }
     let _sched = {
         let _guard = runtime.enter();
         mgr.spawn_scheduler_loop(Duration::from_secs(5))
