@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use tracing::info;
 use url::Url;
 
-use crate::engine::{apply_request_headers, emit_snapshot};
+use crate::engine::{apply_request_headers, emit_snapshot, resolve_unique_filename};
 use crate::error::{CoreError, Result};
 use crate::models::{
     DownloadRecord, DownloadSnapshot, DownloadStatus, RequestHeaders, VerificationStatus,
@@ -110,10 +110,18 @@ where
         .and_then(|s| s.to_str())
         .unwrap_or("stream")
         .to_string();
-    let ts_path = record.save_dir.join(format!("{stem}.ts"));
+    let default_ts = record.save_dir.join(format!("{stem}.ts"));
+    let default_resume = hls_resume_path(&default_ts);
+    let ts_path = if default_ts.exists() && default_resume.exists() {
+        default_ts
+    } else {
+        let ts_name = resolve_unique_filename(&record.save_dir, &format!("{stem}.ts"));
+        record.save_dir.join(&ts_name)
+    };
     let resume_path = hls_resume_path(&ts_path);
     let final_path = if ffmpeg_ok {
-        record.save_dir.join(format!("{stem}.mp4"))
+        let mp4_name = resolve_unique_filename(&record.save_dir, &format!("{stem}.mp4"));
+        record.save_dir.join(mp4_name)
     } else {
         ts_path.clone()
     };
@@ -251,6 +259,12 @@ where
     }
 
     flush_and_sync_writer(out_file).await;
+    if *cancel_rx.borrow() {
+        write_resume_count(&resume_path, &record.url, next_write_idx);
+        record.status = DownloadStatus::Paused;
+        emit_hls_snapshot(&on_snapshot, &record, 0, 0);
+        return Err((CoreError::Paused, record));
+    }
     let _ = std::fs::remove_file(&resume_path);
 
     // Optional lossless remux to .mp4 via ffmpeg when installed.

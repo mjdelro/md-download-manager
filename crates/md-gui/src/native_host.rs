@@ -51,6 +51,11 @@ fn handle_start(port: u16) -> Value {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     if let Err(err) = cmd.spawn() {
         return json!({ "ok": false, "error": format!("failed to launch app: {err}") });
     }

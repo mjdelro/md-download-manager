@@ -40,11 +40,14 @@ pub const EXTENSION_FILES: &[&str] = &[
     "icons/icon128.png",
 ];
 
+use sha2::{Digest, Sha256};
+
 #[derive(Debug, Clone)]
 pub struct UpdateAsset {
     pub name: String,
     pub download_url: String,
     pub size: u64,
+    pub sha256sums_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +122,30 @@ fn parse_version(raw: &str) -> Option<(u64, u64, u64, u8, u64)> {
     Some((major, minor, patch, pre_rank, pre_num))
 }
 
+fn find_sha256sums_url(assets: &[GhAsset]) -> Option<String> {
+    assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .map(|a| a.browser_download_url.clone())
+}
+
+pub fn parse_sha256sums(text: &str, filename: &str) -> Option<String> {
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
+        let name = raw_name.trim_start_matches('*');
+        if name == filename && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
 fn pick_platform_asset(assets: &[GhAsset]) -> Option<UpdateAsset> {
     let suffix = if cfg!(target_os = "linux") {
         ".appimage"
@@ -130,6 +157,7 @@ fn pick_platform_asset(assets: &[GhAsset]) -> Option<UpdateAsset> {
         return None;
     };
 
+    let sha256sums_url = find_sha256sums_url(assets);
     assets
         .iter()
         .find(|a| a.name.to_ascii_lowercase().ends_with(suffix))
@@ -137,6 +165,7 @@ fn pick_platform_asset(assets: &[GhAsset]) -> Option<UpdateAsset> {
             name: a.name.clone(),
             download_url: a.browser_download_url.clone(),
             size: a.size,
+            sha256sums_url,
         })
 }
 
@@ -238,10 +267,12 @@ where
     let mut downloaded: u64 = 0;
 
     let mut file = tokio::fs::File::create(&tmp_dest).await?;
+    let mut hasher = Sha256::new();
     let mut stream = resp.bytes_stream();
     let write_res: Result<()> = async {
         while let Some(chunk) = stream.next().await {
             let bytes = chunk?;
+            hasher.update(&bytes);
             file.write_all(&bytes).await?;
             downloaded += bytes.len() as u64;
             on_progress(downloaded, total);
@@ -255,6 +286,23 @@ where
         let _ = tokio::fs::remove_file(&tmp_dest).await;
         return Err(err);
     }
+
+    if let Some(ref sums_url) = asset.sha256sums_url
+        && sums_url.to_ascii_lowercase().starts_with("https://")
+        && let Ok(sums_resp) = client.get(sums_url).send().await
+        && sums_resp.status().is_success()
+        && let Ok(sums_text) = sums_resp.text().await
+        && let Some(expected) = parse_sha256sums(&sums_text, &safe_name)
+    {
+        let actual = format!("{:x}", hasher.finalize());
+        if actual != expected {
+            let _ = tokio::fs::remove_file(&tmp_dest).await;
+            return Err(CoreError::InvalidConfig(format!(
+                "Update checksum mismatch for {safe_name} (expected {expected}, got {actual})"
+            )));
+        }
+    }
+
     tokio::fs::rename(&tmp_dest, &dest).await?;
 
     #[cfg(unix)]
@@ -402,6 +450,7 @@ fn pick_newest_xpi_asset(releases: &[GhRelease], signed_only: bool) -> Option<(S
                         name: a.name.clone(),
                         download_url: a.browser_download_url.clone(),
                         size: a.size,
+                        sha256sums_url: find_sha256sums_url(&rel.assets),
                     },
                 ));
             }
@@ -601,5 +650,23 @@ mod tests {
             parse_xpi_version("md-download-manager-0.2.3.xpi").as_deref(),
             Some("0.2.3")
         );
+    }
+
+    #[test]
+    fn parse_sha256sums_matches_exact_asset_name() {
+        let h = "3e08d7515bc2485ee09d2f3a1111111111111111111111111111111111111111";
+        let sums = format!(
+            "{h}  MDDownloadManager-0.3.5-x86_64.AppImage\n\
+             {h} *md-download-manager-0.2.9-signed.xpi\n"
+        );
+        assert_eq!(
+            parse_sha256sums(&sums, "MDDownloadManager-0.3.5-x86_64.AppImage").as_deref(),
+            Some(h)
+        );
+        assert_eq!(
+            parse_sha256sums(&sums, "md-download-manager-0.2.9-signed.xpi").as_deref(),
+            Some(h)
+        );
+        assert_eq!(parse_sha256sums(&sums, "missing.AppImage"), None);
     }
 }

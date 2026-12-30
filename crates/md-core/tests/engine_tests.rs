@@ -1053,3 +1053,51 @@ async fn remove_active_download_deletes_partial_after_worker_exits() {
     assert!(!part.exists(), "partial file should be removed after worker exits");
     assert!(!rec.output_path().exists());
 }
+
+#[tokio::test]
+async fn loopback_api_rejects_escape_save_dir() {
+    let dir = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let mgr = DownloadManager::new(db, EngineConfig::default()).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = md_core::build_router(mgr, dir.path().to_path_buf());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+    let traversal = client
+        .post(format!("http://{addr}/add"))
+        .header("Content-Type", "application/json")
+        .body(
+            serde_json::json!({
+                "url": "https://example.com/a.bin",
+                "save_dir": "../escape",
+                "start_immediately": false
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(traversal.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let abs_outside = client
+        .post(format!("http://{addr}/add"))
+        .header("Content-Type", "application/json")
+        .body(
+            serde_json::json!({
+                "url": "https://example.com/a.bin",
+                "save_dir": outside.path().to_string_lossy(),
+                "start_immediately": false
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(abs_outside.status(), reqwest::StatusCode::BAD_REQUEST);
+}

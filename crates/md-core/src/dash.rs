@@ -192,6 +192,12 @@ where
     let unique_name = resolve_unique_filename(&record.save_dir, &desired_name);
     let final_mp4 = record.save_dir.join(&unique_name);
 
+    if *cancel_rx.borrow() {
+        record.status = DownloadStatus::Paused;
+        emit_dash_snapshot(snap_cb.as_ref(), &record, 0, 0);
+        return Err((CoreError::Paused, record));
+    }
+
     if has_audio {
         let v_in = video_tmp.clone();
         let a_in = audio_tmp.clone();
@@ -200,12 +206,11 @@ where
             .await
             .unwrap_or(false);
         if !mux_ok {
-            let _ = std::fs::remove_file(&video_tmp);
-            let _ = std::fs::remove_file(&audio_tmp);
-            let err = CoreError::InvalidConfig(
-                "ffmpeg is required to mux DASH video and audio tracks (or muxing failed)."
-                    .to_string(),
-            );
+            let err = CoreError::InvalidConfig(format!(
+                "ffmpeg is required to mux DASH video and audio tracks (or muxing failed). Partial tracks preserved at {} and {}.",
+                video_tmp.display(),
+                audio_tmp.display()
+            ));
             record.status = DownloadStatus::Failed;
             record.error_message = Some(err.to_string());
             return Err((err, record));

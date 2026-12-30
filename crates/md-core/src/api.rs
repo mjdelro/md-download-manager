@@ -10,11 +10,10 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::{info, warn};
 
 use crate::manager::{AddDownloadRequest, DownloadManager};
-use crate::models::DownloadStatus;
 
 pub const DEFAULT_API_PORT: u16 = 15151;
 
@@ -70,7 +69,9 @@ pub fn build_router_with_show(
     on_show: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Router {
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::predicate(|origin, _req_parts| {
+            origin.to_str().ok().is_some_and(is_allowed_origin)
+        }))
         .allow_methods(Any)
         .allow_headers(Any);
 
@@ -96,31 +97,34 @@ pub fn build_router_with_show(
         .with_state(state)
 }
 
+fn is_allowed_origin(origin: &str) -> bool {
+    match url::Url::parse(origin) {
+        Ok(parsed) => match parsed.scheme() {
+            "moz-extension" | "chrome-extension" | "extension" => true,
+            "http" => matches!(
+                parsed.host_str(),
+                Some("127.0.0.1" | "localhost" | "[::1]")
+            ),
+            _ => false,
+        },
+        Err(_) => false,
+    }
+}
+
 /// Block cross-origin CSRF requests from arbitrary web pages to `127.0.0.1:15151`.
 /// Allows browser extension origins, exact loopback origins, and native/CLI requests without `Origin`.
 async fn reject_untrusted_origins(req: Request, next: Next) -> Response {
-    if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        let allowed = match url::Url::parse(origin) {
-            Ok(parsed) => match parsed.scheme() {
-                "moz-extension" | "chrome-extension" | "extension" => true,
-                "http" => matches!(
-                    parsed.host_str(),
-                    Some("127.0.0.1" | "localhost" | "[::1]")
-                ),
-                _ => false,
-            },
-            Err(_) => false,
-        };
-        if !allowed {
-            warn!("blocked cross-origin API request from untrusted origin: {origin}");
-            return (
-                StatusCode::FORBIDDEN,
-                Json(ErrorBody {
-                    error: "untrusted origin".to_string(),
-                }),
-            )
-                .into_response();
-        }
+    if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok())
+        && !is_allowed_origin(origin)
+    {
+        warn!("blocked cross-origin API request from untrusted origin: {origin}");
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "untrusted origin".to_string(),
+            }),
+        )
+            .into_response();
     }
     next.run(req).await
 }
@@ -228,6 +232,38 @@ async fn handle_add(
     State(state): State<ApiState>,
     Json(req): Json<ApiAddRequest>,
 ) -> impl IntoResponse {
+    if let Some(ref custom_dir) = req.save_dir {
+        let has_parent = custom_dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        if has_parent {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    error: "invalid save_dir (parent traversal not allowed)".to_string(),
+                }),
+            )
+                .into_response();
+        }
+        let base = std::fs::canonicalize(&state.default_save_dir)
+            .unwrap_or_else(|_| state.default_save_dir.clone());
+        let resolved = if custom_dir.is_absolute() {
+            std::fs::canonicalize(custom_dir).unwrap_or_else(|_| custom_dir.clone())
+        } else {
+            let joined = base.join(custom_dir);
+            std::fs::canonicalize(&joined).unwrap_or(joined)
+        };
+        if !resolved.starts_with(&base) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    error: "save_dir must be within the default downloads directory".to_string(),
+                }),
+            )
+                .into_response();
+        }
+    }
+
     let filename = match req.filename {
         Some(raw) if !raw.trim().is_empty() => match validate_api_filename(&raw) {
             Some(clean) => Some(clean),
@@ -350,14 +386,7 @@ async fn handle_remove(
     State(state): State<ApiState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    // Only stop active transfer and delete DB row (keep file on disk by default).
-    if let Ok(Some(rec)) = state.manager.database().get_download(&id)
-        && matches!(
-            rec.status,
-            DownloadStatus::Probing | DownloadStatus::Downloading
-        ) {
-            let _ = state.manager.pause_download(&id);
-        }
+    // Stop active transfer if running and delete DB row (keep file on disk by default).
     match state.manager.remove_download(&id, false) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (
