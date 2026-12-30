@@ -442,14 +442,20 @@ pub async fn probe_url_with_headers(
     Ok(probe)
 }
 
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(crate) async fn probe_url_with_stream(
     client: &Client,
     url: &str,
     req_headers: &RequestHeaders,
 ) -> Result<(ProbeResult, Option<reqwest::Response>)> {
     // Try HEAD first.
-    let head_resp = apply_request_headers(client.head(url), req_headers).send().await;
-    if let Ok(resp) = head_resp
+    let head_resp = tokio::time::timeout(
+        PROBE_TIMEOUT,
+        apply_request_headers(client.head(url), req_headers).send(),
+    )
+    .await;
+    if let Ok(Ok(resp)) = head_resp
         && resp.status().is_success() {
             let final_url = resp.url().to_string();
             let headers = resp.headers();
@@ -484,9 +490,15 @@ pub(crate) async fn probe_url_with_stream(
         }
 
     // Fallback: GET with Range: bytes=0-0 (handles servers/presigned URLs that reject HEAD).
-    let range_resp = apply_request_headers(client.get(url).header(RANGE, "bytes=0-0"), req_headers)
-        .send()
-        .await?;
+    let range_resp = tokio::time::timeout(
+        PROBE_TIMEOUT,
+        apply_request_headers(client.get(url).header(RANGE, "bytes=0-0"), req_headers).send(),
+    )
+    .await
+    .map_err(|_| CoreError::HttpStatus {
+        status: 0,
+        message: "probe timed out waiting for response headers".to_string(),
+    })??;
 
     let status = range_resp.status();
     if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
@@ -497,7 +509,7 @@ pub(crate) async fn probe_url_with_stream(
 
     // Second fallback: plain GET without Range (some CDNs reject HEAD and Range: bytes=0-0
     // with 400/403/405/416/501 even though a normal GET succeeds).
-    let (resp, used_plain_get) = if matches!(
+    let resp = if matches!(
         status,
         StatusCode::BAD_REQUEST
             | StatusCode::FORBIDDEN
@@ -505,9 +517,15 @@ pub(crate) async fn probe_url_with_stream(
             | StatusCode::RANGE_NOT_SATISFIABLE
             | StatusCode::NOT_IMPLEMENTED
     ) {
-        let plain = apply_request_headers(client.get(url), req_headers)
-            .send()
-            .await?;
+        let plain = tokio::time::timeout(
+            PROBE_TIMEOUT,
+            apply_request_headers(client.get(url), req_headers).send(),
+        )
+        .await
+        .map_err(|_| CoreError::HttpStatus {
+            status: 0,
+            message: "probe timed out waiting for response headers".to_string(),
+        })??;
         let p_status = plain.status();
         if p_status == StatusCode::TOO_MANY_REQUESTS || p_status == StatusCode::SERVICE_UNAVAILABLE {
             return Err(CoreError::RateLimited {
@@ -520,14 +538,14 @@ pub(crate) async fn probe_url_with_stream(
                 message: p_status.canonical_reason().unwrap_or("error").to_string(),
             });
         }
-        (plain, true)
+        plain
     } else if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
         return Err(CoreError::HttpStatus {
             status: status.as_u16(),
             message: status.canonical_reason().unwrap_or("error").to_string(),
         });
     } else {
-        (range_resp, false)
+        range_resp
     };
 
     let status = resp.status();
@@ -548,7 +566,9 @@ pub(crate) async fn probe_url_with_stream(
     let suggested_filename = parse_content_disposition(headers);
     let content_type = header_string(headers, CONTENT_TYPE);
 
-    let reusable_resp = if used_plain_get && !supports_range {
+    // Reuse any 200 OK response stream (whether from an ignored Range: bytes=0-0
+    // or from the plain-GET fallback) so streaming endpoints are not fetched twice.
+    let reusable_resp = if status == StatusCode::OK && !supports_range {
         Some(resp)
     } else {
         None
@@ -997,6 +1017,33 @@ where
         1
     };
 
+    // Pre-split large range-capable downloads so `two_conn_threshold` actually launches 2 workers.
+    if can_split
+        && initial_pending.len() == 1
+        && effective_cap >= 2
+        && record.total_bytes.unwrap_or(0) >= config.two_conn_threshold
+    {
+        let first = &initial_pending[0];
+        let old_end = first.end.load(Ordering::Acquire);
+        let cur = first.cursor.load(Ordering::Acquire);
+        if old_end != u64::MAX && old_end.saturating_sub(cur) >= min_split_size.saturating_mul(2) {
+            let mid = cur + (old_end - cur) / 2;
+            first.end.store(mid, Ordering::Release);
+            let new_id = shared.next_seg_id.fetch_add(1, Ordering::Relaxed) as i64;
+            let second = Arc::new(LiveSegment {
+                id: new_id,
+                start: mid,
+                cursor: AtomicU64::new(mid),
+                buffered_end: AtomicU64::new(mid),
+                end: AtomicU64::new(old_end),
+                ewma_bps: AtomicU64::new(0),
+                state: AtomicU8::new(STATE_PENDING),
+            });
+            shared.segments.lock().expect("segments mutex poisoned").push(Arc::clone(&second));
+            initial_pending.push(second);
+        }
+    }
+
     // Always resume existing split segments if present; otherwise start gently.
     let spawn_now = if initial_pending.len() > 1 {
         initial_pending.len().min(effective_cap as usize)
@@ -1038,6 +1085,7 @@ where
     let mut prev_eval_bytes = shared.bytes_written_total.load(Ordering::Relaxed);
     let mut prev_eval_time = Instant::now();
     let mut prev_ramp_bps: Option<f64> = None;
+    let mut ramp_stall_ticks: u32 = 0;
     let mut rate_limited_count: u32 = 0;
     let mut last_rate_limit_at: Option<Instant> = None;
     let mut retry_not_before: Option<Instant> = None;
@@ -1130,6 +1178,7 @@ where
                         shared.rate_limited.store(false, Ordering::Relaxed);
                         last_rate_limit_at = None;
                         prev_ramp_bps = None;
+                        ramp_stall_ticks = 0;
                         debug!("rate-limit cooldown elapsed; re-enabling adaptive work-stealing");
                     } else {
                         continue;
@@ -1178,15 +1227,18 @@ where
 
                 // Ramp up only if the previous split increased aggregate throughput
                 // by at least marginal_gain_threshold (diminishing returns guard).
-                let should_ramp = match prev_ramp_bps {
-                    None => active == 1 && sample_bps > 0.0,
-                    Some(base) if base <= 0.0 => true,
-                    Some(base) => (sample_bps - base) / base >= config.marginal_gain_threshold,
-                };
+                let should_ramp = should_ramp_up(
+                    active,
+                    sample_bps,
+                    &mut prev_ramp_bps,
+                    &mut ramp_stall_ticks,
+                    config.marginal_gain_threshold,
+                );
 
                 if should_ramp
                     && let Some(stolen) = shared.steal_segment(min_split_size) {
                         prev_ramp_bps = Some(sample_bps);
+                        ramp_stall_ticks = 0;
                         debug!("adaptive ramp-up: opening worker {} (baseline {:.0} B/s, active={})", stolen.id, sample_bps, active + 1);
                         launch(stolen, true, None);
                     }
@@ -1746,6 +1798,46 @@ fn subtract_bytes_written(counter: &AtomicU64, amount: u64) {
     }
 }
 
+fn should_ramp_up(
+    active: u32,
+    sample_bps: f64,
+    prev_ramp_bps: &mut Option<f64>,
+    ramp_stall_ticks: &mut u32,
+    marginal_gain_threshold: f64,
+) -> bool {
+    if sample_bps <= 0.0 {
+        return false;
+    }
+    if active == 1 {
+        *ramp_stall_ticks = 0;
+        return true;
+    }
+    match *prev_ramp_bps {
+        None => {
+            *ramp_stall_ticks = 0;
+            true
+        }
+        Some(base) if base <= 0.0 => {
+            *ramp_stall_ticks = 0;
+            true
+        }
+        Some(base) => {
+            if (sample_bps - base) / base >= marginal_gain_threshold {
+                *ramp_stall_ticks = 0;
+                true
+            } else {
+                // Avoid permanently latching on an early burst baseline.
+                *ramp_stall_ticks += 1;
+                if *ramp_stall_ticks >= 2 && sample_bps < base {
+                    *prev_ramp_bps = Some(sample_bps);
+                    *ramp_stall_ticks = 0;
+                }
+                false
+            }
+        }
+    }
+}
+
 async fn backoff_sleep(attempt: u32, cancel_rx: &mut watch::Receiver<bool>) -> Result<()> {
     let base_ms = 250u64.saturating_mul(1u64 << attempt.min(5)).min(8_000);
     // Add deterministic-free sub-second jitter (~0..25%) to avoid thundering-herd retries.
@@ -1764,5 +1856,27 @@ async fn backoff_sleep(attempt: u32, cancel_rx: &mut watch::Receiver<bool>) -> R
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_ramp_up_unlatches_after_burst_dip() {
+        let mut prev = Some(50.0);
+        let mut stalls = 0;
+
+        assert!(!should_ramp_up(2, 0.0, &mut prev, &mut stalls, 0.12));
+        assert!(should_ramp_up(1, 10.0, &mut prev, &mut stalls, 0.12));
+
+        // First lower tick does not immediately reset baseline.
+        assert!(!should_ramp_up(2, 20.0, &mut prev, &mut stalls, 0.12));
+        assert_eq!(prev, Some(50.0));
+        // Second lower tick resets baseline to steady state so future gain can ramp.
+        assert!(!should_ramp_up(2, 20.0, &mut prev, &mut stalls, 0.12));
+        assert_eq!(prev, Some(20.0));
+        assert!(should_ramp_up(2, 23.0, &mut prev, &mut stalls, 0.12));
     }
 }

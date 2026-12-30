@@ -328,7 +328,7 @@ pub struct EngineConfig {
     pub snapshot_interval: Duration,
     /// Per-segment retry attempts on transient errors.
     pub max_segment_retries: u32,
-    /// TTL for learned host connection caps after a 429/503.
+    /// TTL for learned host connection caps after a 429/503/403.
     pub host_limit_ttl: Duration,
     /// User-Agent header sent with requests.
     pub user_agent: String,
@@ -351,7 +351,7 @@ impl Default for EngineConfig {
             marginal_gain_threshold: 0.12,
             snapshot_interval: Duration::from_millis(100),
             max_segment_retries: 5,
-            host_limit_ttl: Duration::from_secs(24 * 3600),
+            host_limit_ttl: Duration::from_secs(15 * 60),
             user_agent: "MD-Download-Manager/0.2".to_string(),
             proxy_url: None,
             proxy_bypass: None,

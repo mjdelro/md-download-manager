@@ -828,3 +828,140 @@ async fn loopback_api_blocks_untrusted_web_origins() {
         .unwrap();
     assert_eq!(ext.status(), reqwest::StatusCode::OK);
 }
+
+#[tokio::test]
+async fn ignored_range_reuses_probe_response_without_double_get() {
+    let payload: Arc<Vec<u8>> = Arc::new((0..(256 * 1024)).map(|i| (i % 251) as u8).collect());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let get_count = Arc::new(AtomicUsize::new(0));
+    let get_count_srv = Arc::clone(&get_count);
+    let payload_srv = Arc::clone(&payload);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let payload = Arc::clone(&payload_srv);
+            let get_count = Arc::clone(&get_count_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("HEAD ") {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+                get_count.fetch_add(1, Ordering::SeqCst);
+                // Ignore Range: bytes=0-0 and stream 200 OK without Content-Length.
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = socket.write_all(&payload).await;
+            });
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let mgr = DownloadManager::new(db, EngineConfig::default()).unwrap();
+    let rec = mgr
+        .add_download(AddDownloadRequest {
+            url: format!("http://{addr}/stream.zip"),
+            save_dir: dir.path().to_path_buf(),
+            filename: Some("stream.zip".to_string()),
+            queue_id: None,
+            max_connections: Some(8),
+            expected_sha256: None,
+            referer: None,
+            cookie: None,
+            user_agent: None,
+            mirror_urls: Vec::new(),
+            allow_duplicate: true,
+            start_immediately: true,
+        })
+        .unwrap();
+
+    let mut rx = mgr.subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(s) = rx.borrow().iter().find(|s| s.id == rec.id)
+            && matches!(s.status, DownloadStatus::Completed | DownloadStatus::Failed)
+        {
+            assert_eq!(s.status, DownloadStatus::Completed, "err: {:?}", s.error_message);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "download timed out");
+        rx.changed().await.unwrap();
+    }
+
+    assert_eq!(get_count.load(Ordering::SeqCst), 1, "should reuse 200 OK from ignored Range probe");
+    let got = std::fs::read(rec.output_path()).unwrap();
+    assert_eq!(got.len(), payload.len());
+    assert_eq!(got.as_slice(), payload.as_slice());
+}
+
+#[tokio::test]
+async fn two_conn_threshold_presplits_initial_segment() {
+    let payload: Arc<Vec<u8>> = Arc::new((0..(6 * 1024 * 1024)).map(|i| (i % 251) as u8).collect());
+    let (url, max_seen) = spawn_test_server(Arc::clone(&payload), true, 1, None).await;
+
+    let dir = tempdir().unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let config = EngineConfig {
+        default_max_connections: 4,
+        min_file_size_to_split: 1024 * 1024,
+        min_split_size: 512 * 1024,
+        two_conn_threshold: 4 * 1024 * 1024,
+        // Disable ramp-up to prove both connections started immediately from pre-split.
+        ramp_eval_interval: Duration::from_secs(60),
+        ..EngineConfig::default()
+    };
+    let mgr = DownloadManager::new(db, config).unwrap();
+    let rec = mgr
+        .add_download(AddDownloadRequest {
+            url,
+            save_dir: dir.path().to_path_buf(),
+            filename: Some("big.bin".to_string()),
+            queue_id: None,
+            max_connections: Some(4),
+            expected_sha256: None,
+            referer: None,
+            cookie: None,
+            user_agent: None,
+            mirror_urls: Vec::new(),
+            allow_duplicate: true,
+            start_immediately: true,
+        })
+        .unwrap();
+
+    let mut rx = mgr.subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(s) = rx.borrow().iter().find(|s| s.id == rec.id)
+            && matches!(s.status, DownloadStatus::Completed | DownloadStatus::Failed)
+        {
+            assert_eq!(s.status, DownloadStatus::Completed, "err: {:?}", s.error_message);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "download timed out");
+        rx.changed().await.unwrap();
+    }
+
+    assert!(
+        max_seen.load(Ordering::SeqCst) >= 2,
+        "expected >= 2 concurrent connections from two_conn_threshold pre-split, got {}",
+        max_seen.load(Ordering::SeqCst)
+    );
+    let got = std::fs::read(rec.output_path()).unwrap();
+    assert_eq!(got.len(), payload.len());
+    assert_eq!(got.as_slice(), payload.as_slice());
+}
