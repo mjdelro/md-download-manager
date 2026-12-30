@@ -101,6 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _guard = runtime.enter();
         DownloadManager::new(db, EngineConfig::default())?
     };
+    let _ = mgr.cleanup_orphaned_partials(&default_save_dir, Duration::from_secs(7 * 24 * 3600));
     let _sched = {
         let _guard = runtime.enter();
         mgr.spawn_scheduler_loop(Duration::from_secs(5))

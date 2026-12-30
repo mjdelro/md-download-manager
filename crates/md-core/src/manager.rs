@@ -103,9 +103,10 @@ pub struct DownloadManager {
     config: EngineConfig,
     limiter: SpeedLimiter,
     active_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
-    // Redownloads requested while a task was still running; applied once it exits.
-    // Lock order: `active_cancels` before `pending_redownloads`.
+    // Redownloads/deletes requested while a task was still running; applied once it exits.
+    // Lock order: `active_cancels` before `pending_redownloads` before `pending_deletes`.
     pending_redownloads: Arc<Mutex<HashMap<String, RedownloadMode>>>,
+    pending_deletes: Arc<Mutex<HashMap<String, DownloadRecord>>>,
     snapshots_tx: watch::Sender<Vec<DownloadSnapshot>>,
     snapshots_arc_tx: watch::Sender<Vec<Arc<DownloadSnapshot>>>,
     snapshots_map: Arc<Mutex<HashMap<String, Arc<DownloadSnapshot>>>>,
@@ -171,6 +172,7 @@ impl DownloadManager {
             limiter: SpeedLimiter::new(initial_speed_limit),
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
             pending_redownloads: Arc::new(Mutex::new(HashMap::new())),
+            pending_deletes: Arc::new(Mutex::new(HashMap::new())),
             snapshots_tx,
             snapshots_arc_tx,
             snapshots_map: Arc::new(Mutex::new(map)),
@@ -533,17 +535,28 @@ impl DownloadManager {
         Ok(())
     }
 
-    /// Unregister a task after its final state is persisted, then apply any deferred redownload.
+    /// Unregister a task after its final state is persisted, then apply any deferred delete or redownload.
     fn finish_task(&self, id: &str) {
-        let pending = {
+        let (pending_redownload, pending_delete) = {
             let mut active = self.active_cancels.lock().expect("active mutex poisoned");
             active.remove(id);
-            self.pending_redownloads
+            let redl = self
+                .pending_redownloads
                 .lock()
                 .expect("pending mutex poisoned")
-                .remove(id)
+                .remove(id);
+            let del = self
+                .pending_deletes
+                .lock()
+                .expect("pending_deletes mutex poisoned")
+                .remove(id);
+            (redl, del)
         };
-        if let Some(mode) = pending
+        if let Some(rec) = pending_delete {
+            remove_download_files(&rec);
+            return;
+        }
+        if let Some(mode) = pending_redownload
             && let Err(err) = self.redownload_with_mode(id, mode)
         {
             warn!("deferred redownload {id} failed: {err}");
@@ -687,41 +700,108 @@ impl DownloadManager {
     }
 
     pub fn remove_download(&self, id: &str, delete_file: bool) -> Result<()> {
-        {
+        let record = self.db.get_download(id)?;
+        let deferred_delete = {
             let active = self.active_cancels.lock().expect("active mutex poisoned");
             self.pending_redownloads
                 .lock()
                 .expect("pending mutex poisoned")
                 .remove(id);
             if let Some(tx) = active.get(id) {
+                if delete_file
+                    && let Some(ref r) = record
+                {
+                    self.pending_deletes
+                        .lock()
+                        .expect("pending_deletes mutex poisoned")
+                        .insert(id.to_string(), r.clone());
+                }
                 let _ = tx.send(true);
+                true
+            } else {
+                false
             }
-        }
-        let record = self.db.get_download(id)?;
+        };
         self.db.delete_download(id)?;
         if delete_file
-            && let Some(r) = record {
-                let path = r.output_path();
-                if path.exists() {
-                    let _ = std::fs::remove_file(path);
-                }
-                let part = r.part_path();
-                if part.exists() {
-                    let _ = std::fs::remove_file(part);
-                }
-                let resume = std::path::PathBuf::from(format!("{}.resume", r.output_path().display()));
-                let _ = std::fs::remove_file(resume);
-                let _ = std::fs::remove_file(r.save_dir.join(format!("{}.video.mdpart", r.filename)));
-                let _ = std::fs::remove_file(r.save_dir.join(format!("{}.video.mdpart.resume", r.filename)));
-                let _ = std::fs::remove_file(r.save_dir.join(format!("{}.audio.mdpart", r.filename)));
-                let _ = std::fs::remove_file(r.save_dir.join(format!("{}.audio.mdpart.resume", r.filename)));
-            }
+            && !deferred_delete
+            && let Some(ref r) = record
+        {
+            remove_download_files(r);
+        }
         {
             let mut map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
             map.remove(id);
             self.broadcast_map(&map);
         }
         Ok(())
+    }
+
+    /// Remove orphaned partial/resume sidecar files older than `max_age` under `root_dir`
+    /// and its immediate subdirectories, skipping anything referenced by a non-completed download.
+    pub fn cleanup_orphaned_partials(
+        &self,
+        root_dir: &std::path::Path,
+        max_age: Duration,
+    ) -> Result<usize> {
+        let mut keep = std::collections::HashSet::new();
+        for dl in self.db.list_downloads()? {
+            if dl.status != DownloadStatus::Completed {
+                for p in download_partial_paths(&dl) {
+                    keep.insert(p);
+                }
+            }
+        }
+        for dl in self
+            .pending_deletes
+            .lock()
+            .expect("pending_deletes mutex poisoned")
+            .values()
+        {
+            for p in download_partial_paths(dl) {
+                keep.insert(p);
+            }
+        }
+
+        let mut dirs = vec![root_dir.to_path_buf()];
+        if let Ok(entries) = std::fs::read_dir(root_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                }
+            }
+        }
+
+        let now = std::time::SystemTime::now();
+        let mut removed = 0usize;
+        for dir in dirs {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() || keep.contains(&path) {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !is_partial_sidecar_name(name) {
+                    continue;
+                }
+                let is_stale = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mtime| now.duration_since(mtime).ok())
+                    .is_some_and(|age| age >= max_age);
+                if is_stale && std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
     }
 
     /// Remove all completed downloads from history WITHOUT deleting any files on disk.
@@ -948,6 +1028,39 @@ impl DownloadManager {
 fn record_to_snapshot(db: &Database, r: DownloadRecord) -> DownloadSnapshot {
     let segs = db.load_segments(&r.id).unwrap_or_default();
     record_to_snapshot_with_segments(r, segs)
+}
+
+fn download_partial_paths(r: &DownloadRecord) -> [PathBuf; 6] {
+    [
+        r.part_path(),
+        PathBuf::from(format!("{}.resume", r.output_path().display())),
+        r.save_dir.join(format!("{}.video.mdpart", r.filename)),
+        r.save_dir.join(format!("{}.video.mdpart.resume", r.filename)),
+        r.save_dir.join(format!("{}.audio.mdpart", r.filename)),
+        r.save_dir.join(format!("{}.audio.mdpart.resume", r.filename)),
+    ]
+}
+
+fn remove_download_files(r: &DownloadRecord) {
+    let path = r.output_path();
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    for p in download_partial_paths(r) {
+        if p.exists() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn is_partial_sidecar_name(name: &str) -> bool {
+    name.ends_with(".mdpart")
+        || name.ends_with(".mdpart.resume")
+        || name.ends_with(".ts.resume")
+        || name.ends_with(".mp4.resume")
+        || name.ends_with(".mkv.resume")
+        || name.ends_with(".webm.resume")
+        || name.ends_with(".m4a.resume")
 }
 
 fn record_to_snapshot_with_segments(

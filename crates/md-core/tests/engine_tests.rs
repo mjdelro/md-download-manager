@@ -965,3 +965,91 @@ async fn two_conn_threshold_presplits_initial_segment() {
     assert_eq!(got.len(), payload.len());
     assert_eq!(got.as_slice(), payload.as_slice());
 }
+
+#[tokio::test]
+async fn cleanup_orphaned_partials_skips_active_and_unrelated_files() {
+    let dir = tempdir().unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let mgr = DownloadManager::new(db, EngineConfig::default()).unwrap();
+
+    let rec = mgr
+        .add_download(AddDownloadRequest {
+            url: "https://example.com/keep.bin".to_string(),
+            save_dir: dir.path().to_path_buf(),
+            filename: Some("keep.bin".to_string()),
+            queue_id: None,
+            max_connections: Some(1),
+            expected_sha256: None,
+            referer: None,
+            cookie: None,
+            user_agent: None,
+            mirror_urls: Vec::new(),
+            allow_duplicate: true,
+            start_immediately: false,
+        })
+        .unwrap();
+
+    std::fs::create_dir_all(&rec.save_dir).unwrap();
+    let kept_part = rec.part_path();
+    let orphan_part = dir.path().join("abandoned.zip.mdpart");
+    let orphan_hls = dir.path().join("abandoned.mp4.resume");
+    let user_resume = dir.path().join("my_cv.resume");
+    let final_file = dir.path().join("keep.zip");
+    for p in [&kept_part, &orphan_part, &orphan_hls, &user_resume, &final_file] {
+        std::fs::write(p, b"data").unwrap();
+    }
+
+    let removed = mgr
+        .cleanup_orphaned_partials(dir.path(), Duration::from_secs(0))
+        .unwrap();
+    assert_eq!(removed, 2);
+    assert!(kept_part.exists(), "queued download partial must be preserved");
+    assert!(user_resume.exists(), "unrelated .resume file must be preserved");
+    assert!(final_file.exists(), "normal file must be preserved");
+    assert!(!orphan_part.exists());
+    assert!(!orphan_hls.exists());
+}
+
+#[tokio::test]
+async fn remove_active_download_deletes_partial_after_worker_exits() {
+    let payload: Arc<Vec<u8>> = Arc::new((0..(4 * 1024 * 1024)).map(|i| (i % 251) as u8).collect());
+    let (url, _) = spawn_test_server(Arc::clone(&payload), true, 15, None).await;
+
+    let dir = tempdir().unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let mgr = DownloadManager::new(db, EngineConfig::default()).unwrap();
+    let rec = mgr
+        .add_download(AddDownloadRequest {
+            url,
+            save_dir: dir.path().to_path_buf(),
+            filename: Some("cancel_me.bin".to_string()),
+            queue_id: None,
+            max_connections: Some(2),
+            expected_sha256: None,
+            referer: None,
+            cookie: None,
+            user_agent: None,
+            mirror_urls: Vec::new(),
+            allow_duplicate: true,
+            start_immediately: true,
+        })
+        .unwrap();
+
+    // Wait briefly until the partial file exists on disk.
+    let part = rec.part_path();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !part.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(part.exists(), "expected partial file to be created while downloading");
+
+    mgr.remove_download(&rec.id, true).unwrap();
+
+    let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while mgr.active_count() > 0 && tokio::time::Instant::now() < exit_deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(mgr.active_count(), 0);
+    assert!(!part.exists(), "partial file should be removed after worker exits");
+    assert!(!rec.output_path().exists());
+}
