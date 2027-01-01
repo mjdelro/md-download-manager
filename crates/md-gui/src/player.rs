@@ -1,11 +1,19 @@
 use std::fs::File;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rodio::{Decoder, OutputStream, Sink, Source};
+use rodio::{OutputStream, Sink, Source};
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+use symphonia::core::units::Time;
+use symphonia::default::{get_codecs, get_probe};
 
 #[derive(Debug, Clone)]
 pub struct TrackEntry {
@@ -51,6 +59,176 @@ impl PlayerSnapshot {
         } else {
             pos
         }
+    }
+}
+
+/// Panic-free Symphonia decoder wrapper implementing `rodio::Source`.
+/// Avoids `rodio` 0.20's `unreachable!()` panic on `SeekError` during `.m4a` initialization.
+struct SymphoniaSource {
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn Decoder>,
+    track_id: u32,
+    channels: u16,
+    sample_rate: u32,
+    total_duration: Option<Duration>,
+    samples: Vec<f32>,
+    sample_idx: usize,
+}
+
+impl SymphoniaSource {
+    fn open(path: &Path) -> Option<Self> {
+        let file = File::open(path).ok()?;
+        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+        let mut hint = Hint::new();
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            hint.with_extension(ext);
+        }
+
+        let probed = get_probe()
+            .format(
+                &hint,
+                mss,
+                &FormatOptions {
+                    enable_gapless: true,
+                    ..Default::default()
+                },
+                &MetadataOptions::default(),
+            )
+            .ok()?;
+
+        let format = probed.format;
+        let track = format
+            .default_track()
+            .filter(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+            .or_else(|| {
+                format
+                    .tracks()
+                    .iter()
+                    .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+            })?;
+
+        let track_id = track.id;
+        let channels = track
+            .codec_params
+            .channels
+            .map(|c| c.count() as u16)
+            .unwrap_or(2);
+        let sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
+        let total_duration = track
+            .codec_params
+            .time_base
+            .zip(track.codec_params.n_frames)
+            .map(|(base, frames)| {
+                let t = base.calc_time(frames);
+                Duration::from_secs_f64((t.seconds as f64 + t.frac).max(0.0))
+            });
+
+        let decoder = get_codecs()
+            .make(&track.codec_params, &DecoderOptions::default())
+            .ok()?;
+
+        let mut src = Self {
+            format,
+            decoder,
+            track_id,
+            channels,
+            sample_rate,
+            total_duration,
+            samples: Vec::new(),
+            sample_idx: 0,
+        };
+        // Decode the first packet eagerly so malformed tracks fail before entering the sink.
+        if !src.fill_buffer() {
+            return None;
+        }
+        Some(src)
+    }
+
+    fn fill_buffer(&mut self) -> bool {
+        let mut decode_errors = 0u8;
+        loop {
+            let packet = match self.format.next_packet() {
+                Ok(p) => p,
+                Err(_) => return false,
+            };
+            if packet.track_id() != self.track_id {
+                continue;
+            }
+            match self.decoder.decode(&packet) {
+                Ok(decoded) => {
+                    let spec = *decoded.spec();
+                    let frames = decoded.frames();
+                    if frames == 0 {
+                        continue;
+                    }
+                    self.channels = spec.channels.count() as u16;
+                    self.sample_rate = spec.rate;
+                    let mut buf = SampleBuffer::<f32>::new(frames as u64, spec);
+                    buf.copy_interleaved_ref(decoded);
+                    self.samples = buf.samples().to_vec();
+                    self.sample_idx = 0;
+                    return true;
+                }
+                Err(SymphoniaError::DecodeError(_)) if decode_errors < 3 => {
+                    decode_errors += 1;
+                    continue;
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+}
+
+impl Iterator for SymphoniaSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.sample_idx >= self.samples.len() && !self.fill_buffer() {
+            return None;
+        }
+        let sample = self.samples[self.sample_idx];
+        self.sample_idx += 1;
+        Some(sample)
+    }
+}
+
+impl Source for SymphoniaSource {
+    fn current_frame_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.total_duration
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        let secs = pos.as_secs();
+        let frac = pos.subsec_nanos() as f64 / 1_000_000_000.0;
+        let target = Time::new(secs, frac);
+        self.format
+            .seek(
+                SeekMode::Coarse,
+                SeekTo::Time {
+                    time: target,
+                    track_id: Some(self.track_id),
+                },
+            )
+            .map_err(|e| {
+                rodio::source::SeekError::Other(Box::new(std::io::Error::other(e.to_string())))
+            })?;
+        self.decoder.reset();
+        self.samples.clear();
+        self.sample_idx = 0;
+        Ok(())
     }
 }
 
@@ -180,10 +358,7 @@ fn audio_loop(rx: Receiver<PlayerCmd>, state: Arc<Mutex<PlayerSnapshot>>) {
             if !entry.path.exists() {
                 continue;
             }
-            let Ok(file) = File::open(&entry.path) else {
-                continue;
-            };
-            let Ok(source) = Decoder::new(BufReader::new(file)) else {
+            let Some(source) = SymphoniaSource::open(&entry.path) else {
                 continue;
             };
             let dur = source
@@ -236,6 +411,7 @@ fn audio_loop(rx: Receiver<PlayerCmd>, state: Arc<Mutex<PlayerSnapshot>>) {
                         active = false;
                         paused = false;
                         play_started_at = None;
+                        output = None;
                         clear_state(&state);
                     }
                 }
@@ -249,7 +425,8 @@ fn audio_loop(rx: Receiver<PlayerCmd>, state: Arc<Mutex<PlayerSnapshot>>) {
                             paused = false;
                             play_started_at = Some(Instant::now());
                         } else {
-                            base_pos_secs = current_pos(false, base_pos_secs, play_started_at, duration_secs);
+                            base_pos_secs =
+                                current_pos(false, base_pos_secs, play_started_at, duration_secs);
                             play_started_at = None;
                             sink.pause();
                             paused = true;
@@ -292,6 +469,7 @@ fn audio_loop(rx: Receiver<PlayerCmd>, state: Arc<Mutex<PlayerSnapshot>>) {
                         active = false;
                         paused = false;
                         play_started_at = None;
+                        output = None;
                         clear_state(&state);
                     }
                 }
@@ -346,9 +524,7 @@ fn audio_loop(rx: Receiver<PlayerCmd>, state: Arc<Mutex<PlayerSnapshot>>) {
                 if !active {
                     continue;
                 }
-                let finished = output
-                    .as_ref()
-                    .is_some_and(|(_, sink)| sink.empty());
+                let finished = output.as_ref().is_some_and(|(_, sink)| sink.empty());
                 if finished && !paused {
                     if index + 1 < queue.len()
                         && let Some((loaded_idx, dur)) =
@@ -425,5 +601,14 @@ mod tests {
         assert_eq!(next_track_index(2, 3), 0);
         assert_eq!(prev_track_index(0, 3), 2);
         assert_eq!(prev_track_index(2, 3), 1);
+    }
+
+    #[test]
+    fn invalid_m4a_returns_none_without_panicking() {
+        let path = std::env::temp_dir().join("md_dm_bad_test.m4a");
+        std::fs::write(&path, b"not a valid m4a file").unwrap();
+        let res = SymphoniaSource::open(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(res.is_none());
     }
 }
