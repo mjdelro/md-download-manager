@@ -3,6 +3,7 @@
 mod extensions;
 mod native_host;
 mod platform;
+mod player;
 mod tray;
 
 use std::collections::HashMap;
@@ -187,6 +188,72 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let models = Rc::new(std::cell::RefCell::new(UiModels::new()));
     models.borrow().bind(&ui);
 
+    let music_player = player::MusicPlayer::new();
+    let _player_timer = {
+        let timer = slint::Timer::default();
+        let ui_weak = ui.as_weak();
+        let player_c = music_player.clone();
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(250),
+            move || {
+                let Some(ui) = ui_weak.upgrade() else {
+                    return;
+                };
+                let snap = player_c.snapshot();
+                if !snap.active && !ui.get_player_active() {
+                    return;
+                }
+                ui.set_player_active(snap.active);
+                ui.set_player_playing(snap.playing);
+                ui.set_player_title(SharedString::from(snap.title.as_str()));
+                ui.set_player_track_label(SharedString::from(snap.track_label()));
+                ui.set_player_time_label(SharedString::from(snap.time_label()));
+                ui.set_player_can_seek(snap.can_seek);
+                if !ui.get_player_seeking() {
+                    ui.set_player_progress(snap.progress());
+                }
+            },
+        );
+        timer
+    };
+    {
+        let player_c = music_player.clone();
+        ui.on_player_toggle_pause(move || {
+            player_c.toggle_pause();
+        });
+    }
+    {
+        let player_c = music_player.clone();
+        ui.on_player_stop(move || {
+            player_c.stop();
+        });
+    }
+    {
+        let player_c = music_player.clone();
+        ui.on_player_next(move || {
+            player_c.next();
+        });
+    }
+    {
+        let player_c = music_player.clone();
+        ui.on_player_prev(move || {
+            player_c.prev();
+        });
+    }
+    {
+        let player_c = music_player.clone();
+        ui.on_player_seek(move |frac| {
+            player_c.seek_fraction(frac);
+        });
+    }
+    {
+        let player_c = music_player.clone();
+        ui.on_player_volume_changed(move |vol| {
+            player_c.set_volume(vol);
+        });
+    }
+
     let tray_handle: Arc<Mutex<Option<Arc<tray::TrayHandle>>>> = Arc::new(Mutex::new(None));
     #[cfg(target_os = "linux")]
     {
@@ -215,6 +282,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let latest_snapshots: Arc<Mutex<Vec<DownloadSnapshot>>> =
         Arc::new(Mutex::new(mgr.list_snapshots()));
+
+    {
+        let player_c = music_player.clone();
+        let snaps_cache = Arc::clone(&latest_snapshots);
+        ui.on_play_all_music(move || {
+            let tracks = collect_music_tracks(&snaps_cache.lock().unwrap());
+            player_c.play_queue(tracks, 0);
+        });
+    }
+    {
+        let player_c = music_player.clone();
+        let snaps_cache = Arc::clone(&latest_snapshots);
+        ui.on_play_track(move |id| {
+            let id_str = id.to_string();
+            let snaps = snaps_cache.lock().unwrap();
+            let tracks = collect_music_tracks(&snaps);
+            let start_idx = snaps
+                .iter()
+                .find(|s| s.id == id_str && s.status == DownloadStatus::Completed && s.category == Category::Music)
+                .and_then(|target| {
+                    let target_path = target.save_dir.join(&target.filename);
+                    tracks.iter().position(|t| t.path == target_path)
+                })
+                .unwrap_or(0);
+            player_c.play_queue(tracks, start_idx);
+        });
+    }
 
     let prev_statuses: Arc<Mutex<HashMap<String, DownloadStatus>>> = Arc::new(Mutex::new(
         latest_snapshots
@@ -1154,10 +1248,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let snaps_cache = Arc::clone(&latest_snapshots);
         let models_c = models.clone();
         let rt = Arc::clone(&runtime);
+        let player_c = music_player.clone();
         ui.on_remove_download_with_file(move |id| {
             let id_str = id.to_string();
             {
                 let mut snaps = snaps_cache.lock().unwrap();
+                if let Some(target) = snaps.iter().find(|s| s.id == id_str) {
+                    player_c.stop_if_playing(&target.save_dir.join(&target.filename));
+                }
                 snaps.retain(|s| s.id != id_str);
                 if let Some(ui) = ui_weak.upgrade() {
                     if ui.get_selected_id() == id {
@@ -1393,6 +1491,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.show()?;
     }
     slint::run_event_loop_until_quit()?;
+    music_player.stop();
     mgr.shutdown(Duration::from_millis(1500));
     Ok(())
 }
@@ -1896,6 +1995,24 @@ fn apply_downloaded_update(path: &std::path::Path) {
         let _ = std::process::Command::new("msiexec").args(["/i"]).arg(path).spawn();
         let _ = slint::quit_event_loop();
     }
+}
+
+fn collect_music_tracks(snaps: &[DownloadSnapshot]) -> Vec<player::TrackEntry> {
+    let mut items: Vec<&DownloadSnapshot> = snaps
+        .iter()
+        .filter(|s| s.status == DownloadStatus::Completed && s.category == Category::Music)
+        .collect();
+    items.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    items
+        .into_iter()
+        .filter_map(|s| {
+            let path = s.save_dir.join(&s.filename);
+            path.exists().then(|| player::TrackEntry {
+                title: s.filename.clone(),
+                path,
+            })
+        })
+        .collect()
 }
 
 fn push_host_settings(ui: &MainWindow, mgr: &DownloadManager) {

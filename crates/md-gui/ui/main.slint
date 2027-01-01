@@ -458,7 +458,7 @@ export component MainWindow inherits Window {
     in-out property <bool> update-ready: false;
     in-out property <float> update-progress: 0.0;
     in property <string> update-sidebar-label: "Checking updates…";
-    in property <string> update-current-version: "0.3.7";
+    in property <string> update-current-version: "0.4.0";
     in property <string> update-latest-version: "";
     in property <string> update-asset-name: "";
     in property <string> update-asset-size: "";
@@ -466,7 +466,26 @@ export component MainWindow inherits Window {
     in property <string> update-status-text: "";
     in property <string> update-error: "";
 
+    // Native Music Player state (never persists last play position)
+    in-out property <bool> player-active: false;
+    in-out property <bool> player-playing: false;
+    in property <string> player-title: "";
+    in property <string> player-track-label: "";
+    in property <string> player-time-label: "0:00";
+    in-out property <float> player-progress: 0.0;
+    in-out property <float> player-volume: 1.0;
+    in property <bool> player-can-seek: false;
+    in-out property <bool> player-seeking: false;
+
     callback filter-changed(string);
+    callback play-all-music();
+    callback play-track(string);
+    callback player-toggle-pause();
+    callback player-stop();
+    callback player-next();
+    callback player-prev();
+    callback player-seek(float);
+    callback player-volume-changed(float);
     callback search-changed(string);
     callback sort-changed(string);
     callback select-download(string);
@@ -655,6 +674,40 @@ export component MainWindow inherits Window {
                             color: Palette.text-muted;
                             font-size: 12px;
                             vertical-alignment: center;
+                        }
+
+                        if root.active-filter == "cat:music": Rectangle {
+                            width: 84px;
+                            height: 30px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: play-all-touch.has-hover ? Palette.accent : Palette.border;
+                            background: play-all-touch.has-hover ? Palette.accent-bg : Palette.surface-raised;
+
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 5px;
+                                Path {
+                                    width: 9px;
+                                    height: 10px;
+                                    y: (parent.height - self.height) / 2;
+                                    commands: "M 1 0.5 L 8.5 5 L 1 9.5 Z";
+                                    fill: Palette.accent;
+                                }
+                                Text {
+                                    text: "Play All";
+                                    color: Palette.text;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            play-all-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.play-all-music(); }
+                            }
                         }
 
                         Rectangle {
@@ -1118,11 +1171,16 @@ export component MainWindow inherits Window {
                                             horizontal-stretch: 0;
                                             y: (parent.height - self.height) / 2;
                                             border-radius: 12px;
-                                            background: Palette.success-bg;
+                                            background: (item.category == "Music" && (row-touch.has-hover || play-badge-touch.has-hover))
+                                                ? Palette.accent-bg
+                                                : Palette.success-bg;
                                             border-width: 1px;
-                                            border-color: Palette.success;
+                                            border-color: (item.category == "Music" && (row-touch.has-hover || play-badge-touch.has-hover))
+                                                ? Palette.accent
+                                                : Palette.success;
 
-                                            Path {
+                                            // Checkmark (hidden on hover for Music items)
+                                            if !(item.category == "Music" && (row-touch.has-hover || play-badge-touch.has-hover)): Path {
                                                 width: 13px;
                                                 height: 13px;
                                                 x: (parent.width - self.width) / 2;
@@ -1130,6 +1188,24 @@ export component MainWindow inherits Window {
                                                 commands: "M 2 6.8 L 5.2 10 L 11 3.2";
                                                 stroke: Palette.success;
                                                 stroke-width: 2px;
+                                            }
+
+                                            // Play icon (shown on hover for completed Music items)
+                                            if item.category == "Music" && (row-touch.has-hover || play-badge-touch.has-hover): Path {
+                                                width: 10px;
+                                                height: 11px;
+                                                x: (parent.width - self.width) / 2 + 1px;
+                                                y: (parent.height - self.height) / 2;
+                                                commands: "M 1.5 1 L 9.5 5.5 L 1.5 10 Z";
+                                                fill: Palette.accent;
+                                            }
+
+                                            play-badge-touch := TouchArea {
+                                                enabled: item.category == "Music";
+                                                mouse-cursor: item.category == "Music" ? pointer : default;
+                                                clicked => {
+                                                    root.play-track(item.id);
+                                                }
                                             }
                                         }
 
@@ -1452,6 +1528,307 @@ export component MainWindow inherits Window {
                                             }
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Slide-up native Music player bar (visible only while a track is active)
+        Rectangle {
+            x: 0px;
+            y: root.height - self.height;
+            width: root.width;
+            height: root.player-active ? 78px : 0px;
+            animate height { duration: 180ms; easing: ease-out; }
+            clip: true;
+            background: Palette.surface;
+
+            TouchArea {}
+
+            // Top hairline divider only (no 4-sided box)
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 1px;
+                background: Palette.border;
+            }
+
+            VerticalLayout {
+                x: 0px;
+                y: 1px;
+                width: parent.width;
+                height: parent.height - 1px;
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 8px;
+                padding-bottom: 10px;
+                spacing: 6px;
+
+                // Row 1: full-width track title + track # on the top right
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.player-title;
+                        color: Palette.text;
+                        font-size: 13px;
+                        font-weight: 600;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 0;
+                        text: root.player-track-label;
+                        color: Palette.text-muted;
+                        font-size: 11px;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // Row 2: transport | seekbar | time | volume triangle
+                HorizontalLayout {
+                    height: 36px;
+                    spacing: 14px;
+
+                    // Vector transport controls
+                    HorizontalLayout {
+                        spacing: 6px;
+                        horizontal-stretch: 0;
+                        alignment: center;
+
+                        // Previous
+                        Rectangle {
+                            width: 30px;
+                            height: 30px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 15px;
+                            background: prev-touch.has-hover ? Palette.hover : transparent;
+
+                            Path {
+                                width: 12px;
+                                height: 12px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                commands: "M 1.5 1.5 L 3.3 1.5 L 3.3 10.5 L 1.5 10.5 Z M 10.5 1.5 L 4.0 6.0 L 10.5 10.5 Z";
+                                fill: Palette.text;
+                            }
+
+                            prev-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.player-prev(); }
+                            }
+                        }
+
+                        // Play / Pause (primary accent circle)
+                        Rectangle {
+                            width: 34px;
+                            height: 34px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 17px;
+                            background: play-touch.has-hover ? Palette.accent-hover : Palette.accent;
+
+                            if !root.player-playing: Path {
+                                width: 12px;
+                                height: 13px;
+                                x: (parent.width - self.width) / 2 + 1px;
+                                y: (parent.height - self.height) / 2;
+                                commands: "M 1.5 1 L 10.5 6.5 L 1.5 12 Z";
+                                fill: Palette.accent-text;
+                            }
+
+                            if root.player-playing: Path {
+                                width: 11px;
+                                height: 12px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                commands: "M 1.5 1 L 4.3 1 L 4.3 11 L 1.5 11 Z M 6.7 1 L 9.5 1 L 9.5 11 L 6.7 11 Z";
+                                fill: Palette.accent-text;
+                            }
+
+                            play-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.player-toggle-pause(); }
+                            }
+                        }
+
+                        // Next
+                        Rectangle {
+                            width: 30px;
+                            height: 30px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 15px;
+                            background: next-touch.has-hover ? Palette.hover : transparent;
+
+                            Path {
+                                width: 12px;
+                                height: 12px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                commands: "M 8.7 1.5 L 10.5 1.5 L 10.5 10.5 L 8.7 10.5 Z M 1.5 1.5 L 8.0 6.0 L 1.5 10.5 Z";
+                                fill: Palette.text;
+                            }
+
+                            next-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.player-next(); }
+                            }
+                        }
+
+                        // Stop
+                        Rectangle {
+                            width: 30px;
+                            height: 30px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 15px;
+                            background: stop-touch.has-hover ? Palette.danger-bg : transparent;
+
+                            Path {
+                                width: 10px;
+                                height: 10px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                commands: "M 1 1 L 9 1 L 9 9 L 1 9 Z";
+                                fill: stop-touch.has-hover ? Palette.danger : Palette.text-muted;
+                            }
+
+                            stop-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.player-stop(); }
+                            }
+                        }
+                    }
+
+                    // Wide custom interactive seekbar (click + drag)
+                    seek-area := Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 140px;
+                        height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        background: transparent;
+
+                        Rectangle {
+                            x: 0px;
+                            y: (parent.height - self.height) / 2;
+                            width: parent.width;
+                            height: (seek-touch.has-hover || seek-touch.pressed) ? 6px : 4px;
+                            border-radius: self.height / 2;
+                            background: Palette.hover;
+                            animate height { duration: 100ms; }
+
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                height: parent.height;
+                                width: parent.width * clamp(root.player-progress, 0.0, 1.0);
+                                border-radius: parent.border-radius;
+                                background: Palette.accent;
+                            }
+                        }
+
+                        Rectangle {
+                            width: (seek-touch.has-hover || seek-touch.pressed) ? 14px : 10px;
+                            height: self.width;
+                            border-radius: self.width / 2;
+                            x: clamp(parent.width * clamp(root.player-progress, 0.0, 1.0) - self.width / 2, 0px, parent.width - self.width);
+                            y: (parent.height - self.height) / 2;
+                            background: Palette.accent;
+                            border-width: 2px;
+                            border-color: Palette.surface;
+                            opacity: root.player-can-seek ? 1.0 : 0.0;
+                            animate width { duration: 100ms; }
+                            animate height { duration: 100ms; }
+                        }
+
+                        seek-touch := TouchArea {
+                            enabled: root.player-can-seek;
+                            mouse-cursor: root.player-can-seek ? pointer : default;
+                            pointer-event(event) => {
+                                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                    root.player-seeking = true;
+                                    root.player-progress = clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0);
+                                } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                                    root.player-progress = clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0);
+                                    root.player-seek(root.player-progress);
+                                    root.player-seeking = false;
+                                } else if event.kind == PointerEventKind.cancel {
+                                    root.player-seeking = false;
+                                }
+                            }
+                            moved => {
+                                if self.pressed {
+                                    root.player-progress = clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0);
+                                }
+                            }
+                        }
+                    }
+
+                    // Elapsed / total time
+                    Text {
+                        width: 92px;
+                        horizontal-stretch: 0;
+                        text: root.player-time-label;
+                        color: Palette.text-muted;
+                        font-size: 11px;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+
+                    // Right-triangle volume wedge (click + drag)
+                    Rectangle {
+                        width: 58px;
+                        height: 22px;
+                        horizontal-stretch: 0;
+                        y: (parent.height - self.height) / 2;
+                        background: transparent;
+
+                        // Unfilled wedge background
+                        Path {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            commands: "M 0 22 L 58 2 L 58 22 Z";
+                            fill: Palette.hover;
+                        }
+
+                        // Clipped active volume wedge
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            height: parent.height;
+                            width: parent.width * clamp(root.player-volume, 0.0, 1.0);
+                            clip: true;
+
+                            Path {
+                                x: 0px;
+                                y: 0px;
+                                width: 58px;
+                                height: 22px;
+                                commands: "M 0 22 L 58 2 L 58 22 Z";
+                                fill: vol-touch.has-hover || vol-touch.pressed ? Palette.accent-hover : Palette.accent;
+                            }
+                        }
+
+                        vol-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            pointer-event(event) => {
+                                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                    root.player-volume = clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0);
+                                    root.player-volume-changed(root.player-volume);
+                                } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                                    root.player-volume = clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0);
+                                    root.player-volume-changed(root.player-volume);
+                                }
+                            }
+                            moved => {
+                                if self.pressed {
+                                    root.player-volume = clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0);
+                                    root.player-volume-changed(root.player-volume);
                                 }
                             }
                         }
