@@ -102,6 +102,7 @@ pub struct DownloadManager {
     client: Client,
     config: EngineConfig,
     limiter: SpeedLimiter,
+    auto_retry_secs: Arc<std::sync::atomic::AtomicU64>,
     active_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     // Redownloads/deletes requested while a task was still running; applied once it exits.
     // Lock order: `active_cancels` before `pending_redownloads` before `pending_deletes`.
@@ -139,6 +140,12 @@ impl DownloadManager {
             .flatten()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
+        let initial_auto_retry = db
+            .get_setting("auto_retry_secs")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
 
         let initial_queues = db.list_queues()?;
         let initial_cat_exts = db.load_category_extensions().unwrap_or_default();
@@ -170,6 +177,7 @@ impl DownloadManager {
             client,
             config: effective_config,
             limiter: SpeedLimiter::new(initial_speed_limit),
+            auto_retry_secs: Arc::new(std::sync::atomic::AtomicU64::new(initial_auto_retry)),
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
             pending_redownloads: Arc::new(Mutex::new(HashMap::new())),
             pending_deletes: Arc::new(Mutex::new(HashMap::new())),
@@ -241,6 +249,17 @@ impl DownloadManager {
         if v == 0 { None } else { Some(v) }
     }
 
+    pub fn set_auto_retry_secs(&self, secs: Option<u64>) {
+        let v = secs.unwrap_or(0);
+        self.auto_retry_secs.store(v, Ordering::Relaxed);
+        let _ = self.db.set_setting("auto_retry_secs", &v.to_string());
+    }
+
+    pub fn auto_retry_secs(&self) -> Option<u64> {
+        let v = self.auto_retry_secs.load(Ordering::Relaxed);
+        if v == 0 { None } else { Some(v) }
+    }
+
     pub fn subscribe(&self) -> watch::Receiver<Vec<DownloadSnapshot>> {
         self.snapshots_tx.subscribe()
     }
@@ -272,6 +291,18 @@ impl DownloadManager {
 
     pub fn delete_host_rule(&self, host: &str) -> Result<()> {
         self.db.delete_host_rule(host)
+    }
+
+    pub fn list_host_limits(&self) -> Result<Vec<crate::models::HostLimit>> {
+        self.db.list_host_limits()
+    }
+
+    pub fn clear_host_limit(&self, host: &str) -> Result<usize> {
+        self.db.clear_host_limit(host)
+    }
+
+    pub fn clear_all_host_limits(&self) -> Result<usize> {
+        self.db.clear_all_host_limits()
     }
 
     pub fn find_duplicate_url(&self, url: &str) -> Option<String> {
@@ -973,6 +1004,29 @@ impl DownloadManager {
                 debug!("scheduler starting {} in queue '{}'", dl.id, queue.name);
                 if self.start_download(&dl.id).is_ok() {
                     running_count += 1;
+                }
+            }
+
+            if let Some(retry_secs) = self.auto_retry_secs()
+                && running_count < queue.max_concurrent
+            {
+                let now_utc = Utc::now();
+                for dl in downloads
+                    .iter()
+                    .filter(|d| d.queue_id == queue.id && d.status == DownloadStatus::Failed)
+                {
+                    if running_count >= queue.max_concurrent {
+                        break;
+                    }
+                    if (now_utc - dl.updated_at).num_seconds() >= retry_secs as i64 {
+                        debug!(
+                            "auto-retrying failed download {} after {}s",
+                            dl.id, retry_secs
+                        );
+                        if self.resume_download(&dl.id).is_ok() {
+                            running_count += 1;
+                        }
+                    }
                 }
             }
         }

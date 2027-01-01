@@ -582,6 +582,48 @@ impl Database {
         Ok(new_max)
     }
 
+    pub fn list_host_limits(&self) -> Result<Vec<HostLimit>> {
+        let now = Utc::now();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT host, effective_max_connections, last_backoff_at, expires_at
+             FROM host_limits ORDER BY host ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let last_str: String = row.get(2)?;
+                let exp_str: String = row.get(3)?;
+                Ok(HostLimit {
+                    host: row.get(0)?,
+                    effective_max_connections: row.get::<_, i64>(1)?.max(1) as u32,
+                    last_backoff_at: parse_dt(&last_str),
+                    expires_at: parse_dt(&exp_str),
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let mut active = Vec::with_capacity(rows.len());
+        for l in rows {
+            if l.expires_at < now {
+                let _ = conn.execute("DELETE FROM host_limits WHERE host = ?1", params![l.host]);
+            } else {
+                active.push(l);
+            }
+        }
+        Ok(active)
+    }
+
+    pub fn clear_host_limit(&self, host: &str) -> Result<usize> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        Ok(conn.execute("DELETE FROM host_limits WHERE host = ?1", params![host])?)
+    }
+
+    pub fn clear_all_host_limits(&self) -> Result<usize> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        Ok(conn.execute("DELETE FROM host_limits", [])?)
+    }
+
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare("SELECT value FROM settings WHERE key = ?1")?;
@@ -831,5 +873,24 @@ mod tests {
         db.checkpoint_progress_and_segments("dl-1", 100, DownloadStatus::Downloading, &stale_segs)
             .unwrap();
         assert_eq!(db.load_segments("dl-1").unwrap()[0].cursor_byte, 500);
+    }
+
+    #[test]
+    fn host_limits_list_and_clear() {
+        let db = Database::open_in_memory().unwrap();
+        db.record_host_backoff("a.example.com", 8, std::time::Duration::from_secs(600))
+            .unwrap();
+        db.record_host_backoff("b.example.com", 8, std::time::Duration::from_secs(600))
+            .unwrap();
+        let limits = db.list_host_limits().unwrap();
+        assert_eq!(limits.len(), 2);
+        assert_eq!(limits[0].host, "a.example.com");
+        assert_eq!(limits[0].effective_max_connections, 4);
+
+        assert_eq!(db.clear_host_limit("a.example.com").unwrap(), 1);
+        assert_eq!(db.list_host_limits().unwrap().len(), 1);
+
+        assert_eq!(db.clear_all_host_limits().unwrap(), 1);
+        assert!(db.list_host_limits().unwrap().is_empty());
     }
 }

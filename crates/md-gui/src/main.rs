@@ -30,6 +30,15 @@ const SPEED_PRESETS: [Option<u64>; 5] = [
     Some(25 * 1024 * 1024),
 ];
 
+const AUTO_RETRY_PRESETS: [Option<u64>; 6] = [
+    None,
+    Some(30),
+    Some(60),
+    Some(300),
+    Some(1800),
+    Some(3600),
+];
+
 struct UiModels {
     downloads: Rc<VecModel<DownloadItem>>,
     download_ids: Vec<String>,
@@ -163,6 +172,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .position(|p| *p == mgr.speed_limit_bps())
     {
         ui.set_speed_limit_index(idx as i32);
+    }
+    if let Some(idx) = AUTO_RETRY_PRESETS
+        .iter()
+        .position(|p| *p == mgr.auto_retry_secs())
+    {
+        ui.set_auto_retry_index(idx as i32);
     }
     ui.set_open_on_boot(platform::is_autostart_enabled());
     ui.set_dark_mode(platform::is_system_dark_mode());
@@ -368,6 +383,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_speed_limit_changed(move |idx| {
             let limit = SPEED_PRESETS.get(idx as usize).copied().flatten();
             mgr_clone.set_speed_limit_bps(limit);
+        });
+    }
+    {
+        let mgr_clone = mgr.clone();
+        ui.on_auto_retry_changed(move |idx| {
+            let secs = AUTO_RETRY_PRESETS.get(idx as usize).copied().flatten();
+            mgr_clone.set_auto_retry_secs(secs);
         });
     }
 
@@ -593,6 +615,88 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Install Browser Extensions modal
     let ext_targets: Arc<Mutex<Vec<(extensions::BrowserTarget, bool)>>> =
         Arc::new(Mutex::new(Vec::new()));
+
+    {
+        let ui_weak = ui.as_weak();
+        let mgr_clone = mgr.clone();
+        ui.on_open_host_settings_dialog(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            ui.set_host_settings_error(SharedString::from(""));
+            push_host_settings(&ui, &mgr_clone);
+            ui.set_show_host_settings_dialog(true);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let mgr_clone = mgr.clone();
+        ui.on_clear_host_backoff(move |host| {
+            let _ = mgr_clone.clear_host_limit(host.as_str());
+            if let Some(ui) = ui_weak.upgrade() {
+                push_host_settings(&ui, &mgr_clone);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let mgr_clone = mgr.clone();
+        ui.on_clear_all_host_backoffs(move || {
+            let _ = mgr_clone.clear_all_host_limits();
+            if let Some(ui) = ui_weak.upgrade() {
+                push_host_settings(&ui, &mgr_clone);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let mgr_clone = mgr.clone();
+        ui.on_save_host_rule(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            let host = ui.get_host_rule_input().trim().to_ascii_lowercase();
+            if host.is_empty() {
+                ui.set_host_settings_error(SharedString::from("Enter a host name."));
+                return;
+            }
+            let conns = match ui.get_host_conns_input().trim().parse::<u32>() {
+                Ok(v) if (1..=32).contains(&v) => v,
+                _ => {
+                    ui.set_host_settings_error(SharedString::from(
+                        "Connections must be a number from 1 to 32.",
+                    ));
+                    return;
+                }
+            };
+            let mut rule = mgr_clone
+                .get_host_rule(&host)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| md_core::HostRule {
+                    host: host.clone(),
+                    ..Default::default()
+                });
+            rule.max_connections_per_file = Some(conns);
+            if let Err(err) = mgr_clone.set_host_rule(&rule) {
+                ui.set_host_settings_error(SharedString::from(err.to_string()));
+                return;
+            }
+            ui.set_host_rule_input(SharedString::from(""));
+            ui.set_host_settings_error(SharedString::from(""));
+            push_host_settings(&ui, &mgr_clone);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let mgr_clone = mgr.clone();
+        ui.on_delete_host_rule(move |host| {
+            let _ = mgr_clone.delete_host_rule(host.as_str());
+            if let Some(ui) = ui_weak.upgrade() {
+                push_host_settings(&ui, &mgr_clone);
+            }
+        });
+    }
 
     {
         let ui_weak = ui.as_weak();
@@ -1792,6 +1896,57 @@ fn apply_downloaded_update(path: &std::path::Path) {
         let _ = std::process::Command::new("msiexec").args(["/i"]).arg(path).spawn();
         let _ = slint::quit_event_loop();
     }
+}
+
+fn push_host_settings(ui: &MainWindow, mgr: &DownloadManager) {
+    let now = chrono::Utc::now();
+    let backoffs: Vec<HostBackoffItem> = mgr
+        .list_host_limits()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|l| {
+            let mins = (l.expires_at - now).num_minutes().max(0);
+            HostBackoffItem {
+                host: SharedString::from(l.host.as_str()),
+                detail: SharedString::from(format!(
+                    "Capped at {} conns • resets in {}m",
+                    l.effective_max_connections, mins
+                )),
+            }
+        })
+        .collect();
+    ui.set_host_backoffs(ModelRc::from(Rc::new(VecModel::from(backoffs))));
+
+    let rules: Vec<HostRuleItem> = mgr
+        .list_host_rules()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| {
+            let mut parts = Vec::new();
+            if let Some(c) = r.max_connections_per_file {
+                parts.push(format!("{c} conns/file"));
+            }
+            if let Some(d) = r.max_concurrent_downloads {
+                parts.push(format!("{d} concurrent"));
+            }
+            if r.referer.is_some() {
+                parts.push("referer".to_string());
+            }
+            if r.cookie.is_some() {
+                parts.push("cookie".to_string());
+            }
+            let detail = if parts.is_empty() {
+                "Default settings".to_string()
+            } else {
+                parts.join(" • ")
+            };
+            HostRuleItem {
+                host: SharedString::from(r.host.as_str()),
+                detail: SharedString::from(detail),
+            }
+        })
+        .collect();
+    ui.set_host_rules(ModelRc::from(Rc::new(VecModel::from(rules))));
 }
 
 fn push_browser_items(ui: &MainWindow, list: &[(extensions::BrowserTarget, bool)]) {

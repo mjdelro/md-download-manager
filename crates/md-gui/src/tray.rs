@@ -1,3 +1,43 @@
+use slint::winit_030::winit::window::WindowLevel;
+use slint::winit_030::WinitWindowAccessor;
+use slint::ComponentHandle;
+
+use crate::MainWindow;
+
+/// Show, unminimize, move to the primary monitor, focus, and raise the main window to the top.
+pub fn bring_to_front(ui: &MainWindow) {
+    let _ = ui.show();
+    let _ = ui.window().with_winit_window(|w| {
+        w.set_minimized(false);
+        if let Some(monitor) = w.primary_monitor().or_else(|| w.current_monitor()) {
+            let m_pos = monitor.position();
+            let m_size = monitor.size();
+            let w_size = w.outer_size();
+            let x = m_pos.x + (m_size.width as i32 - w_size.width as i32).max(0) / 2;
+            let y = m_pos.y + (m_size.height as i32 - w_size.height as i32).max(0) / 2;
+            w.set_outer_position(slint::winit_030::winit::dpi::PhysicalPosition::new(x, y));
+        }
+        w.set_visible(true);
+        w.set_window_level(WindowLevel::AlwaysOnTop);
+        w.focus_window();
+    });
+
+    // Pulse AlwaysOnTop briefly so compositors raise the window completely to the front
+    // without leaving it permanently pinned above everything else.
+    let ui_weak = ui.as_weak();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let _ = ui.window().with_winit_window(|w| {
+                    w.set_window_level(WindowLevel::Normal);
+                    w.focus_window();
+                });
+            }
+        });
+    });
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::path::PathBuf;
@@ -85,6 +125,19 @@ mod linux {
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(ui) = ui_weak.upgrade() {
                                 let _ = ui.show();
+                            }
+                        });
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: "Bring to front".to_string(),
+                    activate: Box::new(|this: &mut Self| {
+                        let ui_weak = this.ui_weak.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_weak.upgrade() {
+                                super::bring_to_front(&ui);
                             }
                         });
                     }),
@@ -242,12 +295,14 @@ mod desktop {
         let menu = Menu::new();
         let status_item = MenuItem::new("Idle", false, None);
         let open_id = MenuId::new("md-open");
+        let front_id = MenuId::new("md-bring-to-front");
         let downloads_id = MenuId::new("md-downloads");
         let pause_id = MenuId::new("md-pause");
         let resume_id = MenuId::new("md-resume");
         let exit_id = MenuId::new("md-exit");
 
         let open_item = MenuItem::with_id(open_id.clone(), "Open", true, None);
+        let front_item = MenuItem::with_id(front_id.clone(), "Bring to front", true, None);
         let downloads_item =
             MenuItem::with_id(downloads_id.clone(), "Show Downloads", true, None);
         let pause_item = MenuItem::with_id(pause_id.clone(), "Pause Downloads", true, None);
@@ -257,6 +312,7 @@ mod desktop {
         let _ = menu.append(&status_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&open_item);
+        let _ = menu.append(&front_item);
         let _ = menu.append(&downloads_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&pause_item);
@@ -296,6 +352,13 @@ mod desktop {
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = ui_w.upgrade() {
                             let _ = ui.show();
+                        }
+                    });
+                } else if *id == front_id {
+                    let ui_w = ui_weak_menu.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_w.upgrade() {
+                            super::bring_to_front(&ui);
                         }
                     });
                 } else if *id == downloads_id {

@@ -19,6 +19,16 @@ export struct BrowserItem {
     detected: bool,
 }
 
+export struct HostBackoffItem {
+    host: string,
+    detail: string,
+}
+
+export struct HostRuleItem {
+    host: string,
+    detail: string,
+}
+
 export struct DownloadItem {
     id: string,
     filename: string,
@@ -357,6 +367,7 @@ export component MainWindow inherits Window {
     in property <string> copy-feedback: "";
     in property <string> total-speed-text: "0 B/s";
     in-out property <int> speed-limit-index: 0;
+    in-out property <int> auto-retry-index: 0;
     in-out property <bool> open-on-boot: false;
     in-out property <bool> dark-mode <=> Palette.dark;
     in-out property <bool> show-app-menu: false;
@@ -431,6 +442,14 @@ export component MainWindow inherits Window {
     in-out property <bool> ext-install-done: false;
     in-out property <bool> ext-install-ok: true;
 
+    // Host Settings (per-host rules & active backoff caps) modal state
+    in-out property <bool> show-host-settings-dialog: false;
+    in property <[HostBackoffItem]> host-backoffs;
+    in property <[HostRuleItem]> host-rules;
+    in-out property <string> host-rule-input: "";
+    in-out property <string> host-conns-input: "8";
+    in-out property <string> host-settings-error: "";
+
     // Software Update modal & sidebar indicator state
     in-out property <bool> show-update-dialog: false;
     in-out property <bool> update-checking: false;
@@ -439,7 +458,7 @@ export component MainWindow inherits Window {
     in-out property <bool> update-ready: false;
     in-out property <float> update-progress: 0.0;
     in property <string> update-sidebar-label: "Checking updates…";
-    in property <string> update-current-version: "0.3.6";
+    in property <string> update-current-version: "0.3.7";
     in property <string> update-latest-version: "";
     in property <string> update-asset-name: "";
     in property <string> update-asset-size: "";
@@ -468,6 +487,7 @@ export component MainWindow inherits Window {
     callback submit-batch();
     callback copy-sha256();
     callback speed-limit-changed(int);
+    callback auto-retry-changed(int);
     callback autostart-toggled(bool);
     callback cat-open-folder(string);
     callback cat-open-extensions(string);
@@ -476,6 +496,11 @@ export component MainWindow inherits Window {
     callback cat-ext-save();
     callback cat-delete(string, bool); // (category_key, delete_files)
     callback open-ext-install-dialog();
+    callback open-host-settings-dialog();
+    callback clear-host-backoff(string);
+    callback clear-all-host-backoffs();
+    callback save-host-rule();
+    callback delete-host-rule(string);
     callback toggle-ext-browser(int, bool);
     callback submit-ext-install();
     callback open-update-dialog();
@@ -509,6 +534,10 @@ export component MainWindow inherits Window {
                     root.show-ext-install-dialog = false;
                     return accept;
                 }
+                if root.show-host-settings-dialog {
+                    root.show-host-settings-dialog = false;
+                    return accept;
+                }
                 if root.show-update-dialog {
                     root.show-update-dialog = false;
                     return accept;
@@ -538,7 +567,7 @@ export component MainWindow inherits Window {
                 root.open-add-dialog();
                 return accept;
             }
-            if !root.show-add-dialog && !root.show-batch-dialog && !root.show-refresh-dialog && !root.show-cat-ext-dialog && !root.show-ext-install-dialog && !root.show-update-dialog && root.selected-id != "" {
+            if !root.show-add-dialog && !root.show-batch-dialog && !root.show-refresh-dialog && !root.show-cat-ext-dialog && !root.show-ext-install-dialog && !root.show-host-settings-dialog && !root.show-update-dialog && root.selected-id != "" {
                 if event.text == Key.Delete {
                     root.remove-download(root.selected-id);
                     return accept;
@@ -1442,7 +1471,7 @@ export component MainWindow inherits Window {
                 x: 16px;
                 y: 50px;
                 width: 256px;
-                height: 192px;
+                height: app-menu-layout.preferred-height;
                 border-radius: 10px;
                 border-width: 1px;
                 border-color: Palette.border;
@@ -1450,7 +1479,7 @@ export component MainWindow inherits Window {
 
                 TouchArea {}
 
-                VerticalLayout {
+                app-menu-layout := VerticalLayout {
                     padding: 8px;
                     spacing: 4px;
                     alignment: start;
@@ -1487,6 +1516,42 @@ export component MainWindow inherits Window {
                             clicked => {
                                 root.show-app-menu = false;
                                 root.open-ext-install-dialog();
+                            }
+                        }
+                    }
+
+                    // 1b. Host Settings row
+                    Rectangle {
+                        height: 34px;
+                        border-radius: 6px;
+                        background: host-item-touch.has-hover ? Palette.hover : transparent;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            alignment: space-between;
+
+                            Text {
+                                text: "Host Settings…";
+                                color: Palette.text;
+                                font-size: 12px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                text: "›";
+                                color: Palette.text-muted;
+                                font-size: 15px;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        host-item-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.show-app-menu = false;
+                                root.open-host-settings-dialog();
                             }
                         }
                     }
@@ -1638,6 +1703,27 @@ export component MainWindow inherits Window {
                             model: ["Unlimited", "1 MB/s", "5 MB/s", "10 MB/s", "25 MB/s"];
                             current-index <=> root.speed-limit-index;
                             selected => { root.speed-limit-changed(self.current-index); }
+                        }
+                    }
+
+                    // 5. Auto-retry failed downloads selector
+                    VerticalLayout {
+                        padding-left: 10px;
+                        padding-right: 6px;
+                        padding-top: 4px;
+                        spacing: 4px;
+
+                        Text {
+                            text: "AUTO-RETRY FAILED";
+                            color: Palette.text-muted;
+                            font-size: 10px;
+                            font-weight: 600;
+                        }
+                        ComboBox {
+                            height: 30px;
+                            model: ["Never", "30s", "1min", "5min", "30mins", "1hr"];
+                            current-index <=> root.auto-retry-index;
+                            selected => { root.auto-retry-changed(self.current-index); }
                         }
                     }
                 }
@@ -2358,6 +2444,202 @@ export component MainWindow inherits Window {
                             text: "Done";
                             primary: true;
                             clicked => { root.submit-ext-install(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Host Settings Modal (active backoffs + per-host connection rules)
+        if root.show-host-settings-dialog: Rectangle {
+            background: #00000099;
+            TouchArea {}
+
+            Rectangle {
+                width: 520px;
+                height: 440px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Palette.border;
+                background: Palette.surface;
+
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text {
+                            text: "Host Settings";
+                            color: Palette.text;
+                            font-size: 16px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        if root.host-backoffs.length > 0: Button {
+                            text: "Reset All Backoffs";
+                            clicked => { root.clear-all-host-backoffs(); }
+                        }
+                    }
+
+                    Text {
+                        text: "Active Backoffs (temporary connection caps from 429/503/403)";
+                        color: Palette.text-muted;
+                        font-size: 11px;
+                    }
+
+                    Rectangle {
+                        height: 110px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Palette.border;
+                        background: Palette.bg;
+                        clip: true;
+
+                        ScrollView {
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 6px;
+                                alignment: start;
+
+                                if root.host-backoffs.length == 0: Text {
+                                    text: "No active host backoffs.";
+                                    color: Palette.text-muted;
+                                    font-size: 11px;
+                                }
+
+                                for b in root.host-backoffs: Rectangle {
+                                    height: 36px;
+                                    border-radius: 6px;
+                                    background: Palette.surface-raised;
+
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 8px;
+                                        spacing: 8px;
+                                        alignment: space-between;
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 1;
+                                            Text {
+                                                text: b.host;
+                                                color: Palette.text;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                            }
+                                            Text {
+                                                text: b.detail;
+                                                color: Palette.warning;
+                                                font-size: 10px;
+                                            }
+                                        }
+
+                                        Button {
+                                            text: "Reset";
+                                            clicked => { root.clear-host-backoff(b.host); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "Per-Host Connection Rules";
+                        color: Palette.text-muted;
+                        font-size: 11px;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "Host (e.g. store-na-phx-4.gofile.io)";
+                            text <=> root.host-rule-input;
+                        }
+                        LineEdit {
+                            width: 72px;
+                            placeholder-text: "Conns";
+                            text <=> root.host-conns-input;
+                        }
+                        Button {
+                            text: "Save Rule";
+                            primary: true;
+                            clicked => { root.save-host-rule(); }
+                        }
+                    }
+
+                    if root.host-settings-error != "": Text {
+                        text: root.host-settings-error;
+                        color: Palette.danger;
+                        font-size: 11px;
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Palette.border;
+                        background: Palette.bg;
+                        clip: true;
+
+                        ScrollView {
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 6px;
+                                alignment: start;
+
+                                if root.host-rules.length == 0: Text {
+                                    text: "No custom host rules configured.";
+                                    color: Palette.text-muted;
+                                    font-size: 11px;
+                                }
+
+                                for r in root.host-rules: Rectangle {
+                                    height: 36px;
+                                    border-radius: 6px;
+                                    background: Palette.surface-raised;
+
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 8px;
+                                        spacing: 8px;
+                                        alignment: space-between;
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 1;
+                                            Text {
+                                                text: r.host;
+                                                color: Palette.text;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                            }
+                                            Text {
+                                                text: r.detail;
+                                                color: Palette.text-muted;
+                                                font-size: 10px;
+                                            }
+                                        }
+
+                                        Button {
+                                            text: "Delete";
+                                            clicked => { root.delete-host-rule(r.host); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        Button {
+                            text: "Close";
+                            clicked => { root.show-host-settings-dialog = false; }
                         }
                     }
                 }
