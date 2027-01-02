@@ -47,6 +47,32 @@ pub(crate) fn jitter_ms(base_ms: u64) -> u64 {
     nanos % (base_ms / 4).max(1)
 }
 
+pub(crate) fn find_ffmpeg() -> Option<PathBuf> {
+    use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
+
+    static CACHED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            #[allow(unused_mut)]
+            let mut candidates = vec![PathBuf::from("ffmpeg")];
+            #[cfg(target_os = "macos")]
+            {
+                candidates.push(PathBuf::from("/opt/homebrew/bin/ffmpeg"));
+                candidates.push(PathBuf::from("/usr/local/bin/ffmpeg"));
+            }
+            candidates.into_iter().find(|bin| {
+                Command::new(bin)
+                    .arg("-version")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            })
+        })
+        .clone()
+}
+
 pub(crate) async fn flush_and_sync_writer(mut out: std::io::BufWriter<std::fs::File>) {
     let _ = tokio::task::spawn_blocking(move || {
         use std::io::Write;

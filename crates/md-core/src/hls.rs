@@ -3,7 +3,6 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::Command;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -34,16 +33,7 @@ struct HlsSegment {
 }
 
 fn has_ffmpeg() -> bool {
-    static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        Command::new("ffmpeg")
-            .arg("-version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    })
+    crate::stream_util::find_ffmpeg().is_some()
 }
 
 pub fn is_hls_url(url: &str) -> bool {
@@ -123,7 +113,11 @@ where
     };
     let resume_path = hls_resume_path(&ts_path);
     let final_path = if ffmpeg_ok {
-        let mp4_name = resolve_unique_filename(&record.save_dir, &format!("{stem}.mp4"));
+        let ts_stem = ts_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&stem);
+        let mp4_name = resolve_unique_filename(&record.save_dir, &format!("{ts_stem}.mp4"));
         record.save_dir.join(mp4_name)
     } else {
         ts_path.clone()
@@ -231,10 +225,8 @@ where
             record.downloaded_bytes += len;
             window_bytes += len;
             next_write_idx += 1;
-            if next_write_idx % 8 == 0 {
-                let _ = out_file.flush();
-                write_resume_count(&resume_path, &record.url, next_write_idx);
-            }
+            let _ = out_file.flush();
+            write_resume_count(&resume_path, &record.url, next_write_idx);
             let done_segs = next_write_idx as u64;
             record.total_bytes = Some((record.downloaded_bytes / done_segs.max(1)) * total_segs);
 
@@ -277,7 +269,9 @@ where
         let ts_in = ts_path.clone();
         let mp4_out = final_path.clone();
         let remux = tokio::task::spawn_blocking(move || {
-            Command::new("ffmpeg")
+            let bin = crate::stream_util::find_ffmpeg()
+                .unwrap_or_else(|| std::path::PathBuf::from("ffmpeg"));
+            Command::new(bin)
                 .args(["-y", "-loglevel", "error", "-i"])
                 .arg(&ts_in)
                 .args(["-c", "copy", "-bsf:a", "aac_adtstoasc"])

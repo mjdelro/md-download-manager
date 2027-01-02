@@ -341,10 +341,8 @@ where
             let total_dl = downloaded_bytes.fetch_add(n, Ordering::Relaxed) + n;
             window_bytes += n;
             next_write_idx += 1;
-            if next_write_idx % 8 == 0 {
-                let _ = out.flush();
-                write_resume_count(&resume_path, &base_record.url, next_write_idx);
-            }
+            let _ = out.flush();
+            write_resume_count(&resume_path, &base_record.url, next_write_idx);
             let done = done_segs.fetch_add(1, Ordering::Relaxed) + 1;
             if last_tick.elapsed() >= Duration::from_millis(180) || done == total_segs {
                 let dt = last_tick.elapsed().as_secs_f64().max(0.01);
@@ -377,7 +375,10 @@ where
 }
 
 fn mux_with_ffmpeg(video: &Path, audio: &Path, out: &Path) -> bool {
-    Command::new("ffmpeg")
+    let Some(bin) = crate::stream_util::find_ffmpeg() else {
+        return false;
+    };
+    Command::new(bin)
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(video)
         .arg("-i")

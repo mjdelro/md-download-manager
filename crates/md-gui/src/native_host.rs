@@ -43,7 +43,11 @@ fn handle_start(port: u16) -> Value {
     if is_desktop_online(port) {
         return json!({ "ok": true, "already_running": true });
     }
-    let Ok(exe) = std::env::current_exe() else {
+    let exe = std::env::var_os("APPIMAGE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok());
+    let Some(exe) = exe else {
         return json!({ "ok": false, "error": "could not resolve executable path" });
     };
     let mut cmd = Command::new(&exe);

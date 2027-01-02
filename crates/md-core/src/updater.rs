@@ -287,51 +287,55 @@ where
         return Err(err);
     }
 
-    if let Some(ref sums_url) = asset.sha256sums_url {
-        if !sums_url.to_ascii_lowercase().starts_with("https://") {
+    let Some(ref sums_url) = asset.sha256sums_url else {
+        let _ = tokio::fs::remove_file(&tmp_dest).await;
+        return Err(CoreError::InvalidConfig(format!(
+            "Release is missing SHA256SUMS.txt; refusing to install unverified update {safe_name}"
+        )));
+    };
+    if !sums_url.to_ascii_lowercase().starts_with("https://") {
+        let _ = tokio::fs::remove_file(&tmp_dest).await;
+        return Err(CoreError::InvalidConfig(format!(
+            "Update checksum URL must use HTTPS for {safe_name}"
+        )));
+    }
+    let sums_resp = match client.get(sums_url).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
             let _ = tokio::fs::remove_file(&tmp_dest).await;
             return Err(CoreError::InvalidConfig(format!(
-                "Update checksum URL must use HTTPS for {safe_name}"
+                "Failed to fetch SHA256SUMS.txt (HTTP {}) for {safe_name}",
+                r.status()
             )));
         }
-        let sums_resp = match client.get(sums_url).send().await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                let _ = tokio::fs::remove_file(&tmp_dest).await;
-                return Err(CoreError::InvalidConfig(format!(
-                    "Failed to fetch SHA256SUMS.txt (HTTP {}) for {safe_name}",
-                    r.status()
-                )));
-            }
-            Err(err) => {
-                let _ = tokio::fs::remove_file(&tmp_dest).await;
-                return Err(CoreError::InvalidConfig(format!(
-                    "Failed to fetch SHA256SUMS.txt for {safe_name}: {err}"
-                )));
-            }
-        };
-        let sums_text = match sums_resp.text().await {
-            Ok(t) => t,
-            Err(err) => {
-                let _ = tokio::fs::remove_file(&tmp_dest).await;
-                return Err(CoreError::InvalidConfig(format!(
-                    "Failed to read SHA256SUMS.txt for {safe_name}: {err}"
-                )));
-            }
-        };
-        let Some(expected) = parse_sha256sums(&sums_text, &safe_name) else {
+        Err(err) => {
             let _ = tokio::fs::remove_file(&tmp_dest).await;
             return Err(CoreError::InvalidConfig(format!(
-                "Missing SHA-256 entry for {safe_name} in SHA256SUMS.txt"
-            )));
-        };
-        let actual = format!("{:x}", hasher.finalize());
-        if actual != expected {
-            let _ = tokio::fs::remove_file(&tmp_dest).await;
-            return Err(CoreError::InvalidConfig(format!(
-                "Update checksum mismatch for {safe_name} (expected {expected}, got {actual})"
+                "Failed to fetch SHA256SUMS.txt for {safe_name}: {err}"
             )));
         }
+    };
+    let sums_text = match sums_resp.text().await {
+        Ok(t) => t,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&tmp_dest).await;
+            return Err(CoreError::InvalidConfig(format!(
+                "Failed to read SHA256SUMS.txt for {safe_name}: {err}"
+            )));
+        }
+    };
+    let Some(expected) = parse_sha256sums(&sums_text, &safe_name) else {
+        let _ = tokio::fs::remove_file(&tmp_dest).await;
+        return Err(CoreError::InvalidConfig(format!(
+            "Missing SHA-256 entry for {safe_name} in SHA256SUMS.txt"
+        )));
+    };
+    let actual = format!("{:x}", hasher.finalize());
+    if actual != expected {
+        let _ = tokio::fs::remove_file(&tmp_dest).await;
+        return Err(CoreError::InvalidConfig(format!(
+            "Update checksum mismatch for {safe_name} (expected {expected}, got {actual})"
+        )));
     }
 
     tokio::fs::rename(&tmp_dest, &dest).await?;

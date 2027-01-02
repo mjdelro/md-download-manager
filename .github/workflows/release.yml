@@ -21,12 +21,14 @@ jobs:
           sudo apt-get install -y libfontconfig1-dev libfreetype-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev libsqlite3-dev libasound2-dev pkg-config zip
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Run tests
+        run: cargo test --workspace
       - name: Build AppImage
         env:
           VERSION: ${{ github.ref_name }}
         run: |
           VERSION="${VERSION#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="0.4.3"; fi
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="0.4.4"; fi
           chmod +x packaging/linux/build-appimage.sh packaging/linux/AppRun
           VERSION="$VERSION" ./packaging/linux/build-appimage.sh
       - uses: actions/upload-artifact@v4
@@ -46,7 +48,7 @@ jobs:
           VERSION: ${{ github.ref_name }}
         run: |
           VERSION="${VERSION#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="0.4.3"; fi
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="0.4.4"; fi
           chmod +x packaging/macos/build-dmg.sh
           VERSION="$VERSION" ./packaging/macos/build-dmg.sh
       - uses: actions/upload-artifact@v4
@@ -70,7 +72,7 @@ jobs:
         run: |
           $v = "${{ github.ref_name }}".TrimStart('v')
           $v = ($v -split '-')[0]
-          if ([string]::IsNullOrWhiteSpace($v) -or $v -eq "main") { $v = "0.4.3" }
+          if ([string]::IsNullOrWhiteSpace($v) -or $v -eq "main") { $v = "0.4.4" }
           .\packaging\windows\build-msi.ps1 -Version $v
       - uses: actions/upload-artifact@v4
         with:

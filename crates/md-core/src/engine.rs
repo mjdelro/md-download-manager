@@ -756,18 +756,54 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
 #[allow(clippy::too_many_arguments, clippy::result_large_err)]
 pub async fn run_download<F, C>(
     client: Client,
-    mut record: DownloadRecord,
+    record: DownloadRecord,
     existing_segments: Vec<SegmentRecord>,
     config: EngineConfig,
     host_cap: u32,
     limiter: SpeedLimiter,
-    mut cancel_rx: watch::Receiver<bool>,
+    cancel_rx: watch::Receiver<bool>,
     on_snapshot: F,
     on_checkpoint: C,
 ) -> std::result::Result<EngineOutput, (CoreError, DownloadRecord, Vec<SegmentRecord>)>
 where
     F: Fn(DownloadSnapshot) + Send + Sync + 'static,
     C: Fn(u64, Vec<SegmentRecord>) + Send + Sync + 'static,
+{
+    let empty_reserved = std::collections::HashSet::new();
+    run_download_with_hooks(
+        client,
+        record,
+        existing_segments,
+        config,
+        host_cap,
+        limiter,
+        cancel_rx,
+        empty_reserved,
+        on_snapshot,
+        on_checkpoint,
+        |_| {},
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+pub async fn run_download_with_hooks<F, C, P>(
+    client: Client,
+    mut record: DownloadRecord,
+    existing_segments: Vec<SegmentRecord>,
+    config: EngineConfig,
+    host_cap: u32,
+    limiter: SpeedLimiter,
+    mut cancel_rx: watch::Receiver<bool>,
+    reserved_filenames: std::collections::HashSet<String>,
+    on_snapshot: F,
+    on_checkpoint: C,
+    on_probed: P,
+) -> std::result::Result<EngineOutput, (CoreError, DownloadRecord, Vec<SegmentRecord>)>
+where
+    F: Fn(DownloadSnapshot) + Send + Sync + 'static,
+    C: Fn(u64, Vec<SegmentRecord>) + Send + Sync + 'static,
+    P: Fn(&DownloadRecord) + Send + Sync + 'static,
 {
     let orig_url = record.url.clone();
     let mut req_headers = RequestHeaders {
@@ -892,9 +928,14 @@ where
                     if next_name != "download.bin" && next_name != record.filename {
                         let new_cat = crate::category::Category::from_filename(&next_name);
                         record.category = new_cat;
-                        record.filename = resolve_unique_filename(&record.save_dir, &next_name);
+                        record.filename = resolve_unique_filename_with_reserved(
+                            &record.save_dir,
+                            &next_name,
+                            &reserved_filenames,
+                        );
                     }
                 }
+                on_probed(&record);
             }
             None => {
                 let err = last_err.unwrap_or_else(|| CoreError::InvalidConfig("no valid url".to_string()));
@@ -1392,7 +1433,7 @@ where
             "pause drain timed out with {remaining_workers} active worker(s); \
              deferring writer close until workers exit"
         );
-    } else if let Err(err) = shared.flush_writer(Duration::from_secs(5)).await {
+    } else if let Err(err) = shared.flush_writer(Duration::from_secs(60)).await {
         shared.record_fatal(CoreError::Io(err));
     }
 
@@ -1764,7 +1805,9 @@ async fn download_segment(
                         let written = slice.len() as u64;
                         shared.bytes_written_total.fetch_add(written, Ordering::Relaxed);
                         window_bytes += written;
-                        attempt = 0;
+                        if supports_range {
+                            attempt = 0;
+                        }
 
                         let target_buf = if segment.ewma_bps.load(Ordering::Relaxed) > 20 * 1024 * 1024 {
                             FAST_WRITE_BUF

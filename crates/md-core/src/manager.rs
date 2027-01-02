@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::category::Category;
 use crate::db::{Database, DEFAULT_QUEUE_ID};
-use crate::engine::{infer_filename, resolve_unique_filename, run_download};
+use crate::engine::{infer_filename, resolve_unique_filename};
 use crate::error::{CoreError, Result};
 use crate::dash::{is_dash_url, run_dash_download};
 use crate::hls::{is_hls_url, run_hls_download};
@@ -109,6 +109,7 @@ pub struct DownloadManager {
     pending_redownloads: Arc<Mutex<HashMap<String, RedownloadMode>>>,
     pending_deletes: Arc<Mutex<HashMap<String, DownloadRecord>>>,
     pending_refreshes: Arc<Mutex<HashMap<String, (String, String)>>>,
+    pending_resumes: Arc<Mutex<std::collections::HashSet<String>>>,
     snapshots_tx: watch::Sender<Vec<DownloadSnapshot>>,
     snapshots_arc_tx: watch::Sender<Vec<Arc<DownloadSnapshot>>>,
     snapshots_map: Arc<Mutex<HashMap<String, Arc<DownloadSnapshot>>>>,
@@ -183,6 +184,7 @@ impl DownloadManager {
             pending_redownloads: Arc::new(Mutex::new(HashMap::new())),
             pending_deletes: Arc::new(Mutex::new(HashMap::new())),
             pending_refreshes: Arc::new(Mutex::new(HashMap::new())),
+            pending_resumes: Arc::new(Mutex::new(std::collections::HashSet::new())),
             snapshots_tx,
             snapshots_arc_tx,
             snapshots_map: Arc::new(Mutex::new(map)),
@@ -510,9 +512,22 @@ impl DownloadManager {
             }
 
             let mgr_for_ckpt = manager.clone();
+            let mgr_for_probe = manager.clone();
             let ckpt_id = record.id.clone();
             let ckpt_in_flight = Arc::new(AtomicBool::new(false));
-            let result = run_download(
+            let reserved_filenames: std::collections::HashSet<String> = manager
+                .snapshots_map
+                .lock()
+                .expect("snapshots mutex poisoned")
+                .values()
+                .filter(|s| {
+                    s.id != record.id
+                        && s.save_dir == record.save_dir
+                        && s.status != DownloadStatus::Completed
+                })
+                .map(|s| s.filename.to_ascii_lowercase())
+                .collect();
+            let result = crate::engine::run_download_with_hooks(
                 client,
                 record,
                 existing_segments,
@@ -520,6 +535,7 @@ impl DownloadManager {
                 host_cap,
                 limiter,
                 cancel_rx,
+                reserved_filenames,
                 move |snap| {
                     mgr_for_snap.publish_existing_snapshot(snap);
                 },
@@ -540,6 +556,11 @@ impl DownloadManager {
                         );
                         flag.store(false, Ordering::Release);
                     }));
+                },
+                move |probed_rec| {
+                    let mut saved = probed_rec.clone();
+                    saved.status = DownloadStatus::Downloading;
+                    let _ = mgr_for_probe.db.update_download(&saved);
                 },
             )
             .await;
@@ -584,7 +605,7 @@ impl DownloadManager {
 
     /// Unregister a task after its final state is persisted, then apply any deferred delete or redownload.
     fn finish_task(&self, id: &str) {
-        let (pending_redownload, pending_delete, pending_refresh) = {
+        let (pending_redownload, pending_delete, pending_refresh, pending_resume) = {
             let mut active = self.active_cancels.lock().expect("active mutex poisoned");
             active.remove(id);
             let redl = self
@@ -602,7 +623,12 @@ impl DownloadManager {
                 .lock()
                 .expect("pending_refreshes mutex poisoned")
                 .remove(id);
-            (redl, del, refr)
+            let resm = self
+                .pending_resumes
+                .lock()
+                .expect("pending_resumes mutex poisoned")
+                .remove(id);
+            (redl, del, refr, resm)
         };
         if let Some(rec) = pending_delete {
             remove_download_files(&rec);
@@ -614,10 +640,16 @@ impl DownloadManager {
             warn!("deferred refresh_url {id} failed: {err}");
             return;
         }
-        if let Some(mode) = pending_redownload
-            && let Err(err) = self.redownload_with_mode(id, mode)
+        if let Some(mode) = pending_redownload {
+            if let Err(err) = self.redownload_with_mode(id, mode) {
+                warn!("deferred redownload {id} failed: {err}");
+            }
+            return;
+        }
+        if pending_resume
+            && let Err(err) = self.start_download(id)
         {
-            warn!("deferred redownload {id} failed: {err}");
+            warn!("deferred resume {id} failed: {err}");
         }
     }
 
@@ -671,6 +703,16 @@ impl DownloadManager {
     }
 
     pub fn resume_download(&self, id: &str) -> Result<()> {
+        {
+            let active = self.active_cancels.lock().expect("active mutex poisoned");
+            if active.contains_key(id) {
+                self.pending_resumes
+                    .lock()
+                    .expect("pending_resumes mutex poisoned")
+                    .insert(id.to_string());
+                return Ok(());
+            }
+        }
         if let Some(mut record) = self.db.get_download(id)? {
             if record.status == DownloadStatus::Paused || record.status == DownloadStatus::Failed {
                 record.status = DownloadStatus::Queued;
@@ -1048,10 +1090,13 @@ impl DownloadManager {
                 continue;
             }
 
-            for dl in downloads
+            let mut queued_in_queue: Vec<&DownloadRecord> = downloads
                 .iter()
                 .filter(|d| d.queue_id == queue.id && d.status == DownloadStatus::Queued)
-            {
+                .collect();
+            // Start oldest queued downloads first (FIFO) so batches run in order (e.g. ep 1..10).
+            queued_in_queue.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+            for dl in queued_in_queue {
                 if running_count >= queue.max_concurrent {
                     break;
                 }
