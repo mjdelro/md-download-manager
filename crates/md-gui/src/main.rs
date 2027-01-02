@@ -146,6 +146,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
             })
             .select();
+        let _ = slint::set_xdg_app_id("md-download-manager");
     }
 
     let ui = MainWindow::new()?;

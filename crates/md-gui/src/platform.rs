@@ -239,9 +239,10 @@ pub fn set_autostart_enabled(enabled: bool) {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let raw_exec = exe
-                .as_deref()
-                .map(|p| p.to_string_lossy().to_string())
+            let raw_exec = std::env::var_os("APPIMAGE")
+                .filter(|v| !v.is_empty())
+                .map(|v| v.to_string_lossy().into_owned())
+                .or_else(|| exe.as_deref().map(|p| p.to_string_lossy().to_string()))
                 .unwrap_or_else(|| "md-download-manager".to_string());
             let escaped = raw_exec
                 .replace('\\', "\\\\")
