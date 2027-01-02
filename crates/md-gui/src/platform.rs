@@ -23,12 +23,42 @@ pub fn open_file(path: &Path) {
     }
     #[cfg(target_os = "windows")]
     {
-        if let Err(err) = Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(path)
-            .spawn()
-        {
-            warn!("failed to open file {}: {err}", path.display());
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        const SW_SHOWNORMAL: i32 = 1;
+        let op: Vec<u16> = std::ffi::OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let file: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc <= 32 {
+            warn!("failed to open file {} (ShellExecuteW code {rc})", path.display());
         }
     }
 }

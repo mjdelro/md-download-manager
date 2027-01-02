@@ -152,7 +152,8 @@ where
             total_segs,
             Arc::clone(&snap_cb),
         );
-        tokio::try_join!(video_fut, audio_fut).map(|_| ())
+        let (video_res, audio_res) = tokio::join!(video_fut, audio_fut);
+        video_res.and(audio_res)
     } else {
         download_track(
             &client,
@@ -516,7 +517,12 @@ pub fn parse_mpd(xml: &str, base_url: &str) -> Result<ParsedMpd> {
 
             let rep_template = extract_tag_attrs(rep_body, "SegmentTemplate").or_else(|| adapt_template.clone());
             let (init_url, segment_urls) = if let Some(tmpl) = &rep_template {
-                expand_segment_template(tmpl, rep_body, &base, &rep_id, bandwidth)
+                let timeline_src = if rep_body.contains("<SegmentTimeline") {
+                    rep_body
+                } else {
+                    adapt_direct
+                };
+                expand_segment_template(tmpl, timeline_src, &base, &rep_id, bandwidth)
             } else if let Some(bu) = extract_inner_text(rep_body, "BaseURL") {
                 let resolved = resolve_url(&base, &bu);
                 (None, vec![resolved])
@@ -722,5 +728,25 @@ mod tests {
     fn parse_mpd_rejects_drm_content_protection() {
         let drm = r#"<MPD><Period><AdaptationSet><ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011"/></AdaptationSet></Period></MPD>"#;
         assert!(parse_mpd(drm, "https://example.com/drm.mpd").is_err());
+    }
+
+    #[test]
+    fn parse_mpd_uses_shared_adaptation_set_segment_timeline() {
+        let mpd = r#"<MPD>
+          <Period>
+            <AdaptationSet contentType="video" mimeType="video/mp4">
+              <SegmentTemplate initialization="init_$RepresentationID$.m4s" media="seg_$RepresentationID$_$Number$.m4s" startNumber="1">
+                <SegmentTimeline>
+                  <S t="0" d="2000" r="1"/>
+                </SegmentTimeline>
+              </SegmentTemplate>
+              <Representation id="v720" bandwidth="2000000"/>
+            </AdaptationSet>
+          </Period>
+        </MPD>"#;
+        let parsed = parse_mpd(mpd, "https://cdn.example.com/s/manifest.mpd").unwrap();
+        let v = parsed.video.expect("video track from shared SegmentTimeline");
+        assert_eq!(v.segment_urls.len(), 2);
+        assert_eq!(v.segment_urls[0], "https://cdn.example.com/s/seg_v720_1.m4s");
     }
 }

@@ -404,6 +404,15 @@ impl Database {
         Ok(count)
     }
 
+    pub fn delete_completed_records_in_category(&self, category: Category) -> Result<usize> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let count = conn.execute(
+            "DELETE FROM downloads WHERE status = 'completed' AND category = ?1",
+            params![category.as_str()],
+        )?;
+        Ok(count)
+    }
+
     pub fn load_category_extensions(&self) -> Result<HashMap<Category, Vec<String>>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
@@ -892,5 +901,49 @@ mod tests {
 
         assert_eq!(db.clear_all_host_limits().unwrap(), 1);
         assert!(db.list_host_limits().unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_completed_records_in_category_scopes_correctly() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let make = |id: &str, category: Category, status: DownloadStatus| DownloadRecord {
+            id: id.to_string(),
+            url: format!("https://example.com/{id}"),
+            host: "example.com".to_string(),
+            filename: id.to_string(),
+            save_dir: PathBuf::from("/tmp"),
+            category,
+            queue_id: DEFAULT_QUEUE_ID.to_string(),
+            total_bytes: Some(10),
+            downloaded_bytes: if status == DownloadStatus::Completed { 10 } else { 0 },
+            status,
+            supports_range: true,
+            etag: None,
+            last_modified: None,
+            max_connections: 4,
+            speed_limit_bps: None,
+            expected_sha256: None,
+            actual_sha256: None,
+            verification_status: VerificationStatus::None,
+            referer: None,
+            cookie: None,
+            user_agent: None,
+            mirror_urls: Vec::new(),
+            error_message: None,
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_download(&make("music-done", Category::Music, DownloadStatus::Completed))
+            .unwrap();
+        db.insert_download(&make("music-paused", Category::Music, DownloadStatus::Paused))
+            .unwrap();
+        db.insert_download(&make("video-done", Category::Video, DownloadStatus::Completed))
+            .unwrap();
+
+        assert_eq!(db.delete_completed_records_in_category(Category::Music).unwrap(), 1);
+        assert!(db.get_download("music-done").unwrap().is_none());
+        assert!(db.get_download("music-paused").unwrap().is_some());
+        assert!(db.get_download("video-done").unwrap().is_some());
     }
 }

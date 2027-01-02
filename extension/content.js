@@ -435,10 +435,26 @@
               showToast(`Grabbed "${filename}"`);
             }
           } else {
-            showToast("MD Download Manager is offline", true);
+            showToast("MD Download Manager is offline — using browser", true);
+            const fallback = document.createElement("a");
+            fallback.href = href;
+            if (hasDownloadAttr) fallback.setAttribute("download", filename);
+            fallback.setAttribute("data-no-md", "1");
+            fallback.style.display = "none";
+            document.body.appendChild(fallback);
+            fallback.click();
+            fallback.remove();
           }
         } catch {
-          showToast("Could not reach MD Download Manager", true);
+          showToast("Could not reach MD Download Manager — using browser", true);
+          const fallback = document.createElement("a");
+          fallback.href = href;
+          if (hasDownloadAttr) fallback.setAttribute("download", filename);
+          fallback.setAttribute("data-no-md", "1");
+          fallback.style.display = "none";
+          document.body.appendChild(fallback);
+          fallback.click();
+          fallback.remove();
         }
       },
       true // capture phase

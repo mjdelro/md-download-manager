@@ -287,13 +287,44 @@ where
         return Err(err);
     }
 
-    if let Some(ref sums_url) = asset.sha256sums_url
-        && sums_url.to_ascii_lowercase().starts_with("https://")
-        && let Ok(sums_resp) = client.get(sums_url).send().await
-        && sums_resp.status().is_success()
-        && let Ok(sums_text) = sums_resp.text().await
-        && let Some(expected) = parse_sha256sums(&sums_text, &safe_name)
-    {
+    if let Some(ref sums_url) = asset.sha256sums_url {
+        if !sums_url.to_ascii_lowercase().starts_with("https://") {
+            let _ = tokio::fs::remove_file(&tmp_dest).await;
+            return Err(CoreError::InvalidConfig(format!(
+                "Update checksum URL must use HTTPS for {safe_name}"
+            )));
+        }
+        let sums_resp = match client.get(sums_url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                let _ = tokio::fs::remove_file(&tmp_dest).await;
+                return Err(CoreError::InvalidConfig(format!(
+                    "Failed to fetch SHA256SUMS.txt (HTTP {}) for {safe_name}",
+                    r.status()
+                )));
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&tmp_dest).await;
+                return Err(CoreError::InvalidConfig(format!(
+                    "Failed to fetch SHA256SUMS.txt for {safe_name}: {err}"
+                )));
+            }
+        };
+        let sums_text = match sums_resp.text().await {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&tmp_dest).await;
+                return Err(CoreError::InvalidConfig(format!(
+                    "Failed to read SHA256SUMS.txt for {safe_name}: {err}"
+                )));
+            }
+        };
+        let Some(expected) = parse_sha256sums(&sums_text, &safe_name) else {
+            let _ = tokio::fs::remove_file(&tmp_dest).await;
+            return Err(CoreError::InvalidConfig(format!(
+                "Missing SHA-256 entry for {safe_name} in SHA256SUMS.txt"
+            )));
+        };
         let actual = format!("{:x}", hasher.finalize());
         if actual != expected {
             let _ = tokio::fs::remove_file(&tmp_dest).await;

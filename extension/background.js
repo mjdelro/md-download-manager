@@ -496,22 +496,22 @@ if (api.webRequest?.onHeadersReceived) {
         }
 
         const referer = details.originUrl || details.documentUrl || undefined;
-        sendToDesktop({ url: details.url, filename, referer })
+        return sendToDesktop({ url: details.url, filename, referer })
           .then((data) => {
             if (data?.duplicate) {
               if (data.existing_id) {
                 notifyActiveTabDuplicatePrompt(data.existing_id, filename);
               }
-              return;
+              return { cancel: true };
             }
             notify("MD Download Manager", `Grabbed "${filename}"`);
             notifyActiveTabToast(`Grabbed "${filename}"`);
+            return { cancel: true };
           })
           .catch(() => {
-            notifyActiveTabToast("Could not reach MD Download Manager", true);
+            notifyActiveTabToast("Could not reach MD Download Manager — using browser", true);
+            return {};
           });
-
-        return { cancel: true };
       },
       { urls: ["http://*/*", "https://*/*"] },
       ["blocking", "responseHeaders"]

@@ -259,7 +259,12 @@ pub fn verify_downloaded_file(
 ) -> Result<VerificationReport> {
     let file_size = std::fs::metadata(path)?.len();
     let size_ok = expected_total.map(|t| file_size == t).unwrap_or(true);
-    let segments_ok = check_segments_contiguous(segments, expected_total);
+    // Stream downloads (HLS/DASH) complete without byte-range SegmentRecords.
+    let segments_ok = if segments.is_empty() {
+        true
+    } else {
+        check_segments_contiguous(segments, expected_total)
+    };
 
     // Short-circuit before hashing if file size already mismatches.
     if !size_ok {
@@ -353,5 +358,15 @@ mod tests {
 
         let (_, _, crc) = compute_file_hashes(&path, Some(ChecksumKind::Crc32)).unwrap();
         assert_eq!(crc.as_deref().map(str::len), Some(8));
+    }
+
+    #[test]
+    fn verify_downloaded_file_allows_empty_segments_for_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stream.mp4");
+        std::fs::write(&path, b"hello stream").unwrap();
+        let report = verify_downloaded_file(&path, Some(12), None, &[]).unwrap();
+        assert!(report.size_ok);
+        assert!(report.segments_ok);
     }
 }

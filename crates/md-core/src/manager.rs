@@ -108,6 +108,7 @@ pub struct DownloadManager {
     // Lock order: `active_cancels` before `pending_redownloads` before `pending_deletes`.
     pending_redownloads: Arc<Mutex<HashMap<String, RedownloadMode>>>,
     pending_deletes: Arc<Mutex<HashMap<String, DownloadRecord>>>,
+    pending_refreshes: Arc<Mutex<HashMap<String, (String, String)>>>,
     snapshots_tx: watch::Sender<Vec<DownloadSnapshot>>,
     snapshots_arc_tx: watch::Sender<Vec<Arc<DownloadSnapshot>>>,
     snapshots_map: Arc<Mutex<HashMap<String, Arc<DownloadSnapshot>>>>,
@@ -181,6 +182,7 @@ impl DownloadManager {
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
             pending_redownloads: Arc::new(Mutex::new(HashMap::new())),
             pending_deletes: Arc::new(Mutex::new(HashMap::new())),
+            pending_refreshes: Arc::new(Mutex::new(HashMap::new())),
             snapshots_tx,
             snapshots_arc_tx,
             snapshots_map: Arc::new(Mutex::new(map)),
@@ -352,7 +354,16 @@ impl DownloadManager {
             .unwrap_or_else(|| infer_filename(&req.url, None));
         let category = self.categorize_filename(&raw_filename);
         let save_dir = category.save_dir_for(&req.save_dir);
-        let filename = resolve_unique_filename(&save_dir, &raw_filename);
+        let reserved: std::collections::HashSet<String> = self
+            .snapshots_map
+            .lock()
+            .expect("snapshots mutex poisoned")
+            .values()
+            .filter(|s| s.save_dir == save_dir && s.status != DownloadStatus::Completed)
+            .map(|s| s.filename.to_ascii_lowercase())
+            .collect();
+        let filename =
+            crate::engine::resolve_unique_filename_with_reserved(&save_dir, &raw_filename, &reserved);
 
         let now = Utc::now();
         let record = DownloadRecord {
@@ -414,7 +425,7 @@ impl DownloadManager {
     }
 
     pub fn start_download(&self, id: &str) -> Result<()> {
-        let record = self
+        let mut record = self
             .db
             .get_download(id)?
             .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
@@ -454,6 +465,11 @@ impl DownloadManager {
                 return Err(e);
             }
         };
+
+        // Persist 'probing' in SQLite so `checkpoint_progress_and_segments` actually writes rows.
+        record.status = DownloadStatus::Probing;
+        let _ = self.db.update_download(&record);
+        self.publish_snapshot(record_to_snapshot(&self.db, record.clone()));
 
         let manager = self.clone();
         let dl_id = id.to_string();
@@ -568,7 +584,7 @@ impl DownloadManager {
 
     /// Unregister a task after its final state is persisted, then apply any deferred delete or redownload.
     fn finish_task(&self, id: &str) {
-        let (pending_redownload, pending_delete) = {
+        let (pending_redownload, pending_delete, pending_refresh) = {
             let mut active = self.active_cancels.lock().expect("active mutex poisoned");
             active.remove(id);
             let redl = self
@@ -581,10 +597,21 @@ impl DownloadManager {
                 .lock()
                 .expect("pending_deletes mutex poisoned")
                 .remove(id);
-            (redl, del)
+            let refr = self
+                .pending_refreshes
+                .lock()
+                .expect("pending_refreshes mutex poisoned")
+                .remove(id);
+            (redl, del, refr)
         };
         if let Some(rec) = pending_delete {
             remove_download_files(&rec);
+            return;
+        }
+        if let Some((new_url, host)) = pending_refresh
+            && let Err(err) = self.apply_refresh_url(id, &new_url, &host)
+        {
+            warn!("deferred refresh_url {id} failed: {err}");
             return;
         }
         if let Some(mode) = pending_redownload
@@ -683,18 +710,14 @@ impl DownloadManager {
 
     pub fn resume_all(&self) -> Result<()> {
         for mut dl in self.db.list_downloads()? {
-            if !matches!(dl.status, DownloadStatus::Paused | DownloadStatus::Queued) {
-                continue;
-            }
             if dl.status == DownloadStatus::Paused {
                 dl.status = DownloadStatus::Queued;
                 dl.error_message = None;
                 let _ = self.db.update_download(&dl);
-                self.publish_snapshot(record_to_snapshot(&self.db, dl.clone()));
+                self.publish_snapshot(record_to_snapshot(&self.db, dl));
             }
-            let _ = self.start_download(&dl.id);
         }
-        Ok(())
+        self.tick_scheduler()
     }
 
     /// Re-run integrity verification (file size, segment contiguity, SHA-256) in the background.
@@ -846,6 +869,17 @@ impl DownloadManager {
         Ok(removed)
     }
 
+    /// Remove completed downloads in a single category from history WITHOUT deleting any files on disk.
+    pub fn clear_completed_in_category(&self, category: Category) -> Result<usize> {
+        let removed = self.db.delete_completed_records_in_category(category)?;
+        {
+            let mut map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
+            map.retain(|_, s| !(s.status == DownloadStatus::Completed && s.category == category));
+            self.broadcast_map(&map);
+        }
+        Ok(removed)
+    }
+
     /// Delete all download records in a category, optionally removing their files on disk.
     pub fn delete_category(&self, category: Category, delete_files: bool) -> Result<usize> {
         let targets: Vec<DownloadRecord> = self
@@ -863,15 +897,35 @@ impl DownloadManager {
 
     /// Update an expired/signed URL while preserving existing segments and partial file on disk.
     pub fn refresh_url(&self, id: &str, new_url: &str) -> Result<()> {
-        let parsed = Url::parse(new_url.trim())?;
+        let trimmed = new_url.trim().to_string();
+        let parsed = Url::parse(&trimmed)?;
         let host = parsed.host_str().unwrap_or("unknown").to_lowercase();
-        let _ = self.pause_download(id);
+        let deferred = {
+            let active = self.active_cancels.lock().expect("active mutex poisoned");
+            if let Some(tx) = active.get(id) {
+                self.pending_refreshes
+                    .lock()
+                    .expect("pending_refreshes mutex poisoned")
+                    .insert(id.to_string(), (trimmed.clone(), host.clone()));
+                let _ = tx.send(true);
+                true
+            } else {
+                false
+            }
+        };
+        if deferred {
+            return Ok(());
+        }
+        self.apply_refresh_url(id, &trimmed, &host)
+    }
+
+    fn apply_refresh_url(&self, id: &str, new_url: &str, host: &str) -> Result<()> {
         let mut record = self
             .db
             .get_download(id)?
             .ok_or_else(|| CoreError::NotFound(id.to_string()))?;
-        record.url = new_url.trim().to_string();
-        record.host = host;
+        record.url = new_url.to_string();
+        record.host = host.to_string();
         record.error_message = None;
         record.status = DownloadStatus::Queued;
         self.db.update_download(&record)?;
@@ -1048,7 +1102,9 @@ impl DownloadManager {
 
     pub fn list_snapshots(&self) -> Vec<DownloadSnapshot> {
         let map = self.snapshots_map.lock().expect("snapshots mutex poisoned");
-        map.values().map(|s| (**s).clone()).collect()
+        let mut list: Vec<DownloadSnapshot> = map.values().map(|s| (**s).clone()).collect();
+        list.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+        list
     }
 
     fn broadcast_map(&self, map: &HashMap<String, Arc<DownloadSnapshot>>) {

@@ -1169,9 +1169,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let models_c = models.clone();
         let rt = Arc::clone(&runtime);
         ui.on_clear_completed(move || {
+            let category = ui_weak.upgrade().and_then(|ui| {
+                let filter = ui.get_active_filter().to_string();
+                filter
+                    .strip_prefix("cat:")
+                    .and_then(|key| Category::ALL.into_iter().find(|c| c.as_str() == key))
+            });
             {
                 let mut snaps = snaps_cache.lock().unwrap();
-                snaps.retain(|s| s.status != DownloadStatus::Completed);
+                match category {
+                    Some(cat) => snaps
+                        .retain(|s| !(s.status == DownloadStatus::Completed && s.category == cat)),
+                    None => snaps.retain(|s| s.status != DownloadStatus::Completed),
+                }
                 if let Some(ui) = ui_weak.upgrade() {
                     let sel = ui.get_selected_id().to_string();
                     if !snaps.iter().any(|s| s.id == sel) {
@@ -1181,7 +1191,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             let _guard = rt.enter();
-            let _ = mgr_clone.clear_completed();
+            let _ = match category {
+                Some(cat) => mgr_clone.clear_completed_in_category(cat),
+                None => mgr_clone.clear_completed(),
+            };
         });
     }
     {
@@ -1396,9 +1409,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     user_agent: None,
                     mirror_urls: Vec::new(),
                     allow_duplicate: false,
-                    start_immediately: true,
+                    start_immediately: false,
                 });
             }
+            let _ = mgr_clone.tick_scheduler();
             ui.set_batch_urls(SharedString::from(""));
             ui.set_batch_error(SharedString::from(""));
             ui.set_show_batch_dialog(false);

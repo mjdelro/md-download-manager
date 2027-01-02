@@ -122,7 +122,11 @@ fn write_message(writer: &mut impl Write, val: &Value) -> io::Result<()> {
 
 /// Idempotently install the native messaging host wrapper script and browser host manifest(s).
 pub fn install_native_host_manifests() {
-    let Ok(exe) = std::env::current_exe() else {
+    let exe = std::env::var_os("APPIMAGE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok());
+    let Some(exe) = exe else {
         return;
     };
     let Some(data_dir) = dirs::data_local_dir().map(|d| d.join("md-download-manager")) else {

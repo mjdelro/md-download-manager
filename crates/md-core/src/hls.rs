@@ -112,7 +112,10 @@ where
         .to_string();
     let default_ts = record.save_dir.join(format!("{stem}.ts"));
     let default_resume = hls_resume_path(&default_ts);
-    let ts_path = if default_ts.exists() && default_resume.exists() {
+    let ts_path = if default_ts.exists()
+        && default_resume.exists()
+        && read_resume_count(&default_resume, &record.url) > 0
+    {
         default_ts
     } else {
         let ts_name = resolve_unique_filename(&record.save_dir, &format!("{stem}.ts"));

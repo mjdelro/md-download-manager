@@ -227,11 +227,29 @@ impl SharedState {
         })
     }
 
-    fn flush_writer(&self) -> std::io::Result<()> {
+    async fn flush_writer(&self, timeout: Duration) -> std::io::Result<()> {
         // Closing the sender signals the writer thread to drain all queued writes and exit.
         let _ = self.writer_tx.lock().expect("writer_tx mutex").take();
-        if let Some(handle) = self.writer_join.lock().expect("writer_join mutex").take() {
-            let _ = handle.join();
+        let handle = self.writer_join.lock().expect("writer_join mutex").take();
+        if let Some(handle) = handle {
+            let join_task = tokio::task::spawn_blocking(move || handle.join());
+            match tokio::time::timeout(timeout, join_task).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(_))) => {
+                    return Err(std::io::Error::other("disk writer thread panicked"));
+                }
+                Ok(Err(err)) => {
+                    return Err(std::io::Error::other(format!(
+                        "disk writer join task failed: {err}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "disk writer flush timed out",
+                    ));
+                }
+            }
         }
         if let Some(msg) = self.writer_error.lock().expect("writer_error mutex").take() {
             return Err(std::io::Error::other(msg));
@@ -473,7 +491,7 @@ pub(crate) async fn probe_url_with_stream(
             let suggested_filename = parse_content_disposition(headers);
             let content_type = header_string(headers, CONTENT_TYPE);
 
-            if total_bytes.is_some() {
+            if total_bytes.is_some_and(|n| n > 0) {
                 return Ok((
                     ProbeResult {
                         total_bytes,
@@ -691,8 +709,19 @@ fn parse_content_disposition(headers: &reqwest::header::HeaderMap) -> Option<Str
 }
 
 pub fn resolve_unique_filename(save_dir: &std::path::Path, filename: &str) -> String {
+    let empty = std::collections::HashSet::new();
+    resolve_unique_filename_with_reserved(save_dir, filename, &empty)
+}
+
+pub fn resolve_unique_filename_with_reserved(
+    save_dir: &std::path::Path,
+    filename: &str,
+    reserved_lower: &std::collections::HashSet<String>,
+) -> String {
     let available = |name: &str| {
-        !save_dir.join(name).exists() && !save_dir.join(format!("{name}.mdpart")).exists()
+        !reserved_lower.contains(&name.to_ascii_lowercase())
+            && !save_dir.join(name).exists()
+            && !save_dir.join(format!("{name}.mdpart")).exists()
     };
     if available(filename) {
         return filename.to_string();
@@ -762,23 +791,41 @@ where
 
         let mut last_err: Option<CoreError> = None;
         let mut probed: Option<(String, ProbeResult)> = None;
+        let orig_host = reqwest::Url::parse(&orig_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
         for cand_url in candidates {
-            match probe_url_with_stream(&client, &cand_url, &req_headers).await {
+            let cand_host = reqwest::Url::parse(&cand_url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+            let mut probe_headers = req_headers.clone();
+            if cand_host != orig_host {
+                probe_headers.cookie = None;
+            }
+            match probe_url_with_stream(&client, &cand_url, &probe_headers).await {
                 Ok((probe, resp)) => {
+                    if cand_host != orig_host {
+                        req_headers.cookie = None;
+                        record.cookie = None;
+                    }
                     initial_probe_resp = resp;
                     probed = Some((cand_url, probe));
                     break;
                 }
-                Err(CoreError::HttpStatus { status: 403, .. }) if req_headers.user_agent.is_some() => {
+                Err(CoreError::HttpStatus { status: 403, .. }) if probe_headers.user_agent.is_some() => {
                     // Some hosts reject spoofed browser User-Agents without matching TLS fingerprints
                     // (e.g. bot/JA3 checks). Retry once using the engine's default User-Agent.
                     debug!("403 with forwarded User-Agent on {cand_url}; retrying with default UA");
-                    let mut fallback_headers = req_headers.clone();
+                    let mut fallback_headers = probe_headers;
                     fallback_headers.user_agent = None;
                     match probe_url_with_stream(&client, &cand_url, &fallback_headers).await {
                         Ok((probe, resp)) => {
                             req_headers.user_agent = None;
                             record.user_agent = None;
+                            if cand_host != orig_host {
+                                req_headers.cookie = None;
+                                record.cookie = None;
+                            }
                             initial_probe_resp = resp;
                             probed = Some((cand_url, probe));
                             break;
@@ -859,11 +906,20 @@ where
     }
 
     // Pre-flight disk space check when total length is known.
+    let final_path = record.output_path();
+    let part_path = record.part_path();
+    let work_path = if !existing_segments.is_empty() && final_path.exists() && !part_path.exists() {
+        final_path.clone()
+    } else {
+        part_path.clone()
+    };
+    let on_disk_bytes = std::fs::metadata(&work_path).map(|m| m.len()).unwrap_or(0);
     if let Some(total) = record.total_bytes {
         let already: u64 = existing_segments
             .iter()
             .map(|s| s.cursor_byte.saturating_sub(s.start_byte))
-            .sum();
+            .sum::<u64>()
+            .max(on_disk_bytes);
         let remaining = total.saturating_sub(already);
         if let Err((required, available)) = crate::disk::check_disk_space(&record.save_dir, remaining) {
             let err = CoreError::InsufficientDiskSpace { required, available };
@@ -879,15 +935,20 @@ where
         return Err((CoreError::Io(err), record, existing_segments));
     }
 
+    // If we had saved resume segments but the partial file was deleted externally,
+    // restart cleanly from byte 0 rather than writing past a sparse hole of zeros.
+    let mut existing_segments = existing_segments;
+    if !existing_segments.is_empty() && !work_path.exists() {
+        warn!(
+            "partial file {} missing on resume; restarting from byte 0",
+            work_path.display()
+        );
+        existing_segments.clear();
+        record.downloaded_bytes = 0;
+    }
+
     // Write to `<filename>.mdpart` during transfer and atomically rename on completion.
     // If resuming a legacy partial file already at `<filename>`, keep using it seamlessly.
-    let final_path = record.output_path();
-    let part_path = record.part_path();
-    let work_path = if !existing_segments.is_empty() && final_path.exists() && !part_path.exists() {
-        final_path.clone()
-    } else {
-        part_path.clone()
-    };
     let file = match OpenOptions::new()
         .create(true)
         .write(true)
@@ -998,7 +1059,13 @@ where
         .map(|t| config.effective_min_split_size(t))
         .unwrap_or(config.min_split_size);
 
-    let validator = record.etag.clone().or_else(|| record.last_modified.clone());
+    // RFC 9110 §13.1.5: If-Range requires a strong validator; ignore weak ETags (W/"...").
+    let strong_etag = record
+        .etag
+        .as_deref()
+        .filter(|e| !e.trim_start().starts_with("W/"))
+        .map(str::to_string);
+    let validator = strong_etag.or_else(|| record.last_modified.clone());
 
     // Spawn workers for any incomplete existing segments up to effective_cap.
     let mut initial_pending: Vec<Arc<LiveSegment>> = initial_segments
@@ -1319,7 +1386,13 @@ where
         .await;
     }
 
-    if let Err(err) = shared.flush_writer() {
+    let remaining_workers = shared.active_workers.load(Ordering::Relaxed);
+    if paused && remaining_workers > 0 {
+        warn!(
+            "pause drain timed out with {remaining_workers} active worker(s); \
+             deferring writer close until workers exit"
+        );
+    } else if let Err(err) = shared.flush_writer(Duration::from_secs(5)).await {
         shared.record_fatal(CoreError::Io(err));
     }
 
@@ -1560,12 +1633,22 @@ async fn download_segment(
                 false
             };
 
-            let resp = match req.send().await {
-                Ok(r) => r,
-                Err(err) => {
+            let resp = match tokio::time::timeout(PROBE_TIMEOUT, req.send()).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(err)) => {
                     attempt += 1;
                     if attempt > max_retries {
                         return Err(CoreError::Http(err));
+                    }
+                    backoff_sleep(attempt, cancel_rx).await?;
+                    continue;
+                }
+                Err(_) => {
+                    attempt += 1;
+                    if attempt > max_retries {
+                        return Err(CoreError::InvalidConfig(
+                            "request timed out waiting for response headers".to_string(),
+                        ));
                     }
                     backoff_sleep(attempt, cancel_rx).await?;
                     continue;
@@ -1591,7 +1674,11 @@ async fn download_segment(
             });
         }
 
-        if sent_range && status == StatusCode::OK {
+        if status == StatusCode::OK && !sent_range && !supports_range && segment.start == 0 {
+            // Non-range retries restart from byte 0; reset cursor so we overwrite instead of appending.
+            segment.cursor.store(0, Ordering::Release);
+            segment.buffered_end.store(0, Ordering::Release);
+        } else if sent_range && status == StatusCode::OK {
             // Server ignored Range/If-Range (file changed or range disallowed mid-flight).
             if start > 0 || segment.start > 0 {
                 return Err(CoreError::RemoteChanged);
@@ -1878,5 +1965,48 @@ mod tests {
         assert!(!should_ramp_up(2, 20.0, &mut prev, &mut stalls, 0.12));
         assert_eq!(prev, Some(20.0));
         assert!(should_ramp_up(2, 23.0, &mut prev, &mut stalls, 0.12));
+    }
+
+    #[tokio::test]
+    async fn flush_writer_times_out_when_writer_hangs() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let file = Arc::new(tmp.reopen().unwrap());
+        let (tx, _rx) = mpsc::channel::<WriteCmd>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _ = release_rx.recv();
+        });
+        let shared = SharedState {
+            segments: Mutex::new(Vec::new()),
+            next_seg_id: AtomicU64::new(1),
+            bytes_written_total: AtomicU64::new(0),
+            active_workers: AtomicU64::new(0),
+            rate_limited: AtomicBool::new(false),
+            fatal_error: Mutex::new(None),
+            writer_error: Arc::new(Mutex::new(None)),
+            writer_tx: Mutex::new(Some(tx)),
+            writer_join: Mutex::new(Some(handle)),
+            effective_host_cap: AtomicU64::new(1),
+            limiter: SpeedLimiter::new(0),
+            req_headers: RequestHeaders::default(),
+            file,
+        };
+        let err = shared
+            .flush_writer(Duration::from_millis(50))
+            .await
+            .expect_err("expected timeout");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn resolve_unique_filename_avoids_reserved_inflight_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reserved = std::collections::HashSet::new();
+        reserved.insert("setup.exe".to_string());
+        assert_eq!(
+            resolve_unique_filename_with_reserved(dir.path(), "SETUP.EXE", &reserved),
+            "SETUP (1).EXE"
+        );
     }
 }
